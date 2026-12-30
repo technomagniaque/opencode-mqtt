@@ -1,4 +1,5 @@
-import { readFile } from "node:fs/promises"
+import { constants } from "node:fs"
+import { access, readFile } from "node:fs/promises"
 import { EOL } from "node:os"
 import path from "node:path"
 import { Effect } from "effect"
@@ -13,7 +14,7 @@ import { ask } from "../../../mqtt/socket"
 import { ServiceConfig } from "../../../services/service-config"
 import { decodePolicy } from "../../../services/updater"
 import { OPENCODE_VERSION } from "../../../version"
-import { listenerAddress, loadSettings, mqttPaths } from "./common"
+import { listenerAddress, loadSettings, mqttPaths, toError } from "./common"
 
 const CONFIG_FILES = ["config.json", "opencode.json", "opencode.jsonc"] as const
 
@@ -70,79 +71,121 @@ async function inspectGlobalConfigs(
   return { updateDisabled: policy === "disable", floatingPlugins }
 }
 
-export default Runtime.handler(
-  Commands.commands.mqtt.commands.check,
-  Effect.fn("cli.mqtt.check")(function* () {
-    const global = yield* Global.Service
-    const paths = mqttPaths(global)
-    const errors: string[] = []
-    const warnings: string[] = []
-
-    const settings = yield* Effect.tryPromise(() => loadSettings(paths)).pipe(
-      Effect.catch((error) =>
-        Effect.sync(() => {
-          errors.push(error instanceof Error ? error.message : "Invalid MQTT settings")
-          return undefined
-        }),
-      ),
+async function isCommandRunnable(binary: string): Promise<boolean> {
+  if (binary.includes("/") || path.isAbsolute(binary)) {
+    return access(binary, constants.X_OK).then(
+      () => true,
+      () => false,
     )
+  }
+  return Bun.which(binary) !== null
+}
 
-    const serviceConfig = yield* ServiceConfig.read().pipe(
-      Effect.catch(() =>
-        Effect.sync(() => {
-          errors.push("Could not read service configuration")
-          return undefined
-        }),
-      ),
-    )
-    if (serviceConfig?.disabled === true) {
-      errors.push("Background service is disabled")
+const handler = Effect.fn("cli.mqtt.check")(function* () {
+  const global = yield* Global.Service
+  const paths = mqttPaths(global)
+  const errors: string[] = []
+  const warnings: string[] = []
+
+  const settings = yield* Effect.tryPromise({
+    try: () => loadSettings(paths),
+    catch: toError,
+  }).pipe(
+    Effect.catch((error) =>
+      Effect.sync(() => {
+        errors.push(error.message)
+        return undefined
+      }),
+    ),
+  )
+
+  if (settings) {
+    const hubExecutable = settings.hub.command[0]!
+    const runnable = yield* Effect.tryPromise({
+      try: () => isCommandRunnable(hubExecutable),
+      catch: toError,
+    }).pipe(Effect.catch(() => Effect.succeed(false)))
+    if (!runnable) {
+      errors.push(`Hub relay command not found or not executable: ${hubExecutable}`)
     }
+  }
 
-    const registration = yield* ServiceConfig.registrationFile().pipe(
-      Effect.flatMap((file) => Service.discover({ file })),
-      Effect.catch(() => Effect.succeed(undefined)),
-    )
-    let serverVersion: string | undefined
-    if (registration) {
-      try {
-        requireLoopback(registration.url)
-        const client = OpenCode.make({ baseUrl: registration.url, headers: Service.headers(registration) })
-        const info = yield* Effect.tryPromise(() => client.server.info({ signal: AbortSignal.timeout(3_000) }))
-        serverVersion = info.version
-        if (info.version !== OPENCODE_VERSION) {
-          warnings.push(`Shared server version (${info.version}) differs from CLI (${OPENCODE_VERSION})`)
-        }
-      } catch (error) {
-        errors.push(error instanceof Error ? error.message : "Shared server check failed")
+  const serviceConfig = yield* ServiceConfig.read().pipe(
+    Effect.catch((error) =>
+      Effect.sync(() => {
+        errors.push(toError(error).message)
+        return undefined
+      }),
+    ),
+  )
+  if (serviceConfig?.disabled === true) {
+    errors.push("Background service is disabled")
+  }
+
+  const registration = yield* ServiceConfig.registrationFile().pipe(
+    Effect.flatMap((file) => Service.discover({ file })),
+    Effect.catch(() => Effect.succeed(undefined)),
+  )
+  let serverVersion: string | undefined
+  if (registration) {
+    try {
+      requireLoopback(registration.url)
+      const client = OpenCode.make({ baseUrl: registration.url, headers: Service.headers(registration) })
+      const info = yield* Effect.tryPromise({
+        try: () => client.server.info({ signal: AbortSignal.timeout(3_000) }),
+        catch: toError,
+      })
+      serverVersion = info.version
+      if (info.version !== OPENCODE_VERSION) {
+        warnings.push(`Shared server version (${info.version}) differs from CLI (${OPENCODE_VERSION})`)
       }
-    } else {
-      warnings.push("Shared background server is not running")
+    } catch (error) {
+      errors.push(toError(error).message)
     }
+  } else {
+    warnings.push("Shared background server is not running")
+  }
 
-    const configAudit = yield* Effect.promise(() => inspectGlobalConfigs(global.config))
-    if (!configAudit.updateDisabled) {
-      warnings.push('Global config does not set "update": "disable"')
-    }
-    if (configAudit.floatingPlugins.length > 0) {
-      warnings.push(`Unpinned plugin versions found in: ${configAudit.floatingPlugins.join(", ")}`)
-    }
+  const configAudit = yield* Effect.tryPromise({
+    try: () => inspectGlobalConfigs(global.config),
+    catch: toError,
+  }).pipe(Effect.catch(() => Effect.succeed({ updateDisabled: false, floatingPlugins: [] })))
+  if (!configAudit.updateDisabled) {
+    warnings.push('Global config does not set "update": "disable"')
+  }
+  if (configAudit.floatingPlugins.length > 0) {
+    warnings.push(`Unpinned plugin versions found in: ${configAudit.floatingPlugins.join(", ")}`)
+  }
 
-    const running = (yield* Effect.promise(() => ask(paths.socket))) !== undefined
+  const running =
+    (yield* Effect.tryPromise({
+      try: () => ask(paths.socket),
+      catch: toError,
+    }).pipe(Effect.catch(() => Effect.succeed(undefined)))) !== undefined
 
-    if (settings) {
-      process.stdout.write(`address: ${listenerAddress(settings)}${EOL}`)
-      process.stdout.write(`coordinators: ${settings.coordinators.length}${EOL}`)
-      process.stdout.write(`peers: ${settings.peers.length}${EOL}`)
-      process.stdout.write(
-        `roles: agent=true controller=${settings.roles.controller} zoneMaster=${settings.roles.zoneMaster}${EOL}`,
-      )
-    }
-    process.stdout.write(`listener: ${running ? "running" : "stopped"}${EOL}`)
-    if (serverVersion) process.stdout.write(`server version: ${serverVersion}${EOL}`)
-    for (const warning of warnings) process.stdout.write(`warning: ${warning}${EOL}`)
-    for (const error of errors) process.stderr.write(`error: ${error}${EOL}`)
+  if (settings) {
+    process.stdout.write(`address: ${listenerAddress(settings)}${EOL}`)
+    process.stdout.write(`coordinators: ${settings.coordinators.length}${EOL}`)
+    process.stdout.write(`peers: ${settings.peers.length}${EOL}`)
+    process.stdout.write(
+      `roles: agent=true controller=${settings.roles.controller} zoneMaster=${settings.roles.zoneMaster}${EOL}`,
+    )
+  }
+  process.stdout.write(`listener: ${running ? "running" : "stopped"}${EOL}`)
+  if (serverVersion) process.stdout.write(`server version: ${serverVersion}${EOL}`)
+  for (const warning of warnings) process.stdout.write(`warning: ${warning}${EOL}`)
+  for (const error of errors) process.stderr.write(`error: ${error}${EOL}`)
 
-    if (errors.length > 0) process.exitCode = 1
-  }),
+  if (errors.length > 0) process.exitCode = 1
+})
+
+export default Runtime.handler(Commands.commands.mqtt.commands.check, () =>
+  handler().pipe(
+    Effect.catch((error) =>
+      Effect.sync(() => {
+        process.stderr.write(toError(error).message + EOL)
+        process.exitCode = 1
+      }),
+    ),
+  ),
 )

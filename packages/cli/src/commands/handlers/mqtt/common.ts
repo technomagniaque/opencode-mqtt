@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises"
+import { lstat, readFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { Effect } from "effect"
@@ -14,6 +14,10 @@ import { OPENCODE_VERSION } from "../../../version"
 
 export const SYSTEM_CONFIG_PATH = "/etc/opencode/mqtt.json"
 export const SERVICE_NAME = "opencode-mqtt.service"
+
+export class ServiceDisabledError extends Error {
+  readonly _tag = "ServiceDisabledError"
+}
 
 export type MqttPaths = {
   userConfig: string
@@ -54,13 +58,39 @@ export function listenerAddress(settings: Settings): string {
   return `${settings.listener}@${settings.host}`
 }
 
+export function toError(error: unknown): Error {
+  return error instanceof Error ? error : new Error(String(error))
+}
+
 function errorCode(error: unknown): string | undefined {
   return typeof error === "object" && error !== null && "code" in error && typeof error.code === "string"
     ? error.code
     : undefined
 }
 
+async function assertSystemFileProtected(file: string): Promise<boolean> {
+  let info
+  try {
+    info = await lstat(file)
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return false
+    throw new Error(`Could not stat ${file}`)
+  }
+  if (!info.isFile() || info.uid !== 0 || (info.mode & 0o022) !== 0) {
+    throw new Error(`System MQTT settings at ${file} must be a regular file owned by root and not writable by others`)
+  }
+  const parentInfo = await lstat(path.dirname(file)).catch(() => undefined)
+  if (!parentInfo || !parentInfo.isDirectory() || parentInfo.uid !== 0 || (parentInfo.mode & 0o022) !== 0) {
+    throw new Error(`System MQTT settings directory for ${file} must be owned by root and not writable by others`)
+  }
+  return true
+}
+
 async function readJsonFile(file: string, optional: boolean): Promise<unknown> {
+  if (optional) {
+    const present = await assertSystemFileProtected(file)
+    if (!present) return undefined
+  }
   let raw: string
   try {
     raw = await readFile(file, "utf8")
@@ -89,7 +119,9 @@ export async function loadSettings(paths: MqttPaths): Promise<Settings> {
 export const connectLocalServer = Effect.fn("cli.mqtt.connect-local-server")(function* () {
   const serviceConfig = yield* ServiceConfig.read()
   if (serviceConfig.disabled === true) {
-    return yield* Effect.fail(new Error("Background service is disabled; refusing to start a private server"))
+    return yield* Effect.fail(
+      new ServiceDisabledError("Background service is disabled; refusing to start a private server"),
+    )
   }
   const resolved = yield* ServerConnection.resolve({ mismatch: "ignore" })
   requireLoopback(resolved.endpoint.url)
