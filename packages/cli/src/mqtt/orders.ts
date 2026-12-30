@@ -147,6 +147,7 @@ export async function finishOrder(
     continued: boolean
     tours: number
     restoreSnapshot?: boolean
+    staleWriteSession?: StaleWriteSession
   },
 ): Promise<void> {
   const target = replyTarget(order.from, ctx.settings)
@@ -180,6 +181,7 @@ export async function finishOrder(
           ? restoreJobFromSnapshot(jobs, order.thread, order.snapshot, "idle")
           : jobs.map((job) => (job.thread === order.thread ? { ...job, state: "idle" } : job)),
       doneOrder: true,
+      staleWriteSession: params.staleWriteSession,
     })
   })
   void ctx.outbox.flush().catch(() => {})
@@ -247,6 +249,31 @@ async function prepareRelay(
   return { archive, promptText }
 }
 
+async function tryRestoreReadOnly(
+  activeClient: OpenCodeClient,
+  sessionID: string,
+  permissions: ReturnType<typeof readOnly>,
+): Promise<boolean> {
+  try {
+    await activeClient.session.update({ sessionID, permissions })
+    return true
+  } catch (error) {
+    return isSessionNotFound(error)
+  }
+}
+
+async function recordStaleWriteSession(ctx: OrderContext, sessionID: string, folders: string[]): Promise<void> {
+  await ctx.store
+    .mutate((current) => ({
+      ...current,
+      staleWriteSessions: [
+        ...(current.staleWriteSessions ?? []).filter((entry) => entry.sessionID !== sessionID),
+        { sessionID, folders },
+      ],
+    }))
+    .catch(() => {})
+}
+
 async function settleTurnResult(
   ctx: OrderContext,
   order: StoredOrder,
@@ -254,10 +281,13 @@ async function settleTurnResult(
   result: Awaited<ReturnType<typeof waitForTurn>>,
   activeClient: OpenCodeClient,
   restorePermissions: ReturnType<typeof readOnly>,
-) {
+  readFolders: string[],
+): Promise<boolean> {
+  let restored = true
   if (order.mode === "auto") {
-    await activeClient.session.update({ sessionID: job.session, permissions: restorePermissions }).catch(() => {})
+    restored = await tryRestoreReadOnly(activeClient, job.session, restorePermissions)
   }
+  const staleWriteSession = !restored ? { sessionID: job.session, folders: readFolders } : undefined
   if (result.kind === "timeout") {
     await finishOrder(ctx, order, {
       ok: false,
@@ -266,8 +296,9 @@ async function settleTurnResult(
       sessionID: job.session,
       continued: order.continued ?? false,
       tours: job.turns,
+      staleWriteSession,
     })
-    return
+    return restored
   }
   if (result.outcome === "succeeded") {
     await finishOrder(ctx, order, {
@@ -276,8 +307,9 @@ async function settleTurnResult(
       sessionID: job.session,
       continued: order.continued ?? false,
       tours: job.turns,
+      staleWriteSession,
     })
-    return
+    return restored
   }
   const reason: Reason = result.outcome === "interrupted" ? "interrupted" : "failed"
   await finishOrder(ctx, order, {
@@ -287,7 +319,9 @@ async function settleTurnResult(
     sessionID: job.session,
     continued: order.continued ?? false,
     tours: job.turns,
+    staleWriteSession,
   })
+  return restored
 }
 
 export async function processOrder(ctx: OrderContext, order: StoredOrder): Promise<void> {
@@ -521,6 +555,7 @@ export async function processOrder(ctx: OrderContext, order: StoredOrder): Promi
       directory: activeOrder.directory,
       sleep: ctx.sleep,
     })
+    let writeRestored = activeOrder.mode !== "auto"
     try {
       await watcher.ready
       activeOrder = { ...activeOrder, phase: "envoyé", sentAt }
@@ -531,6 +566,7 @@ export async function processOrder(ctx: OrderContext, order: StoredOrder): Promi
           ? current.jobs.map((job) => (job.thread === nextJob.thread ? nextJob : job))
           : [...current.jobs, nextJob],
         orders: { ...current.orders, [activeOrder.id]: activeOrder },
+        staleWriteSessions: (current.staleWriteSessions ?? []).filter((entry) => entry.sessionID !== sessionID),
       }))
 
       try {
@@ -544,7 +580,14 @@ export async function processOrder(ctx: OrderContext, order: StoredOrder): Promi
         if (isTransportError(error)) ctx.resetClient()
         const presence = await checkPromptPresence(activeClient, sessionID, activeOrder.messageID)
         if (presence === "missing") {
-          await holdOrder(ctx, activeOrder, "failed", { session: sessionID, restoreSnapshot: true })
+          const restored =
+            activeOrder.mode === "auto" ? await tryRestoreReadOnly(activeClient, sessionID, restorePermissions) : true
+          writeRestored = restored
+          await holdOrder(ctx, activeOrder, "failed", {
+            session: sessionID,
+            restoreSnapshot: true,
+            staleWriteSession: !restored ? { sessionID, folders: readFolders } : undefined,
+          })
           return
         }
       }
@@ -560,30 +603,48 @@ export async function processOrder(ctx: OrderContext, order: StoredOrder): Promi
         now: ctx.now,
         sleep: ctx.sleep,
       })
-      await settleTurnResult(ctx, activeOrder, nextJob, result, activeClient, restorePermissions)
+      writeRestored = await settleTurnResult(
+        ctx,
+        activeOrder,
+        nextJob,
+        result,
+        activeClient,
+        restorePermissions,
+        readFolders,
+      )
     } finally {
       watcher.stop()
-      if (activeOrder.mode === "auto") {
-        await activeClient.session.update({ sessionID, permissions: restorePermissions }).catch(() => {})
+      if (activeOrder.mode === "auto" && !writeRestored) {
+        const restored = await tryRestoreReadOnly(activeClient, sessionID, restorePermissions)
+        if (!restored) await recordStaleWriteSession(ctx, sessionID, readFolders)
       }
     }
     return
   }
 
   if (activeOrder.phase === "envoyé") {
+    let writeRestored = activeOrder.mode !== "auto"
     try {
       let presence: "queued" | "delivered" | "missing"
       try {
         presence = await checkPromptPresence(activeClient, sessionID, activeOrder.messageID)
       } catch (error) {
         if (isSessionNotFound(error)) {
+          writeRestored = true
           await holdOrder(ctx, activeOrder, "session_missing", { session: sessionID, restoreSnapshot: true })
           return
         }
         throw error
       }
       if (presence === "missing") {
-        await holdOrder(ctx, activeOrder, "interrupted", { session: sessionID, restoreSnapshot: true })
+        const restored =
+          activeOrder.mode === "auto" ? await tryRestoreReadOnly(activeClient, sessionID, restorePermissions) : true
+        writeRestored = restored
+        await holdOrder(ctx, activeOrder, "interrupted", {
+          session: sessionID,
+          restoreSnapshot: true,
+          staleWriteSession: !restored ? { sessionID, folders: readFolders } : undefined,
+        })
         return
       }
       const currentJob = ctx.store.current().jobs.find((job) => job.thread === activeOrder.thread) ?? {
@@ -619,13 +680,22 @@ export async function processOrder(ctx: OrderContext, order: StoredOrder): Promi
           now: ctx.now,
           sleep: ctx.sleep,
         })
-        await settleTurnResult(ctx, activeOrder, currentJob, result, activeClient, restorePermissions)
+        writeRestored = await settleTurnResult(
+          ctx,
+          activeOrder,
+          currentJob,
+          result,
+          activeClient,
+          restorePermissions,
+          readFolders,
+        )
       } finally {
         watcher.stop()
       }
     } finally {
-      if (activeOrder.mode === "auto") {
-        await activeClient.session.update({ sessionID, permissions: restorePermissions }).catch(() => {})
+      if (activeOrder.mode === "auto" && !writeRestored) {
+        const restored = await tryRestoreReadOnly(activeClient, sessionID, restorePermissions)
+        if (!restored) await recordStaleWriteSession(ctx, sessionID, readFolders)
       }
     }
   }

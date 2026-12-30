@@ -6,7 +6,7 @@ import { HubClosed, type Hub } from "./hub"
 import { evaluate, type Message } from "./message"
 import { holdOrder, type OrderContext, processOrder } from "./orders"
 import { buildReplyData, createOutboxHandle, nextOutboxId, replyTarget } from "./outbox"
-import { type PeerContext, processPeerData, reportPeerFailure } from "./peers"
+import { type PeerContext, processPeerData, reportPeerFailure, wrapPeerData } from "./peers"
 import { readOnly } from "./permissions"
 import {
   createStoreHandle,
@@ -141,9 +141,25 @@ export function create(input: Dependencies): Daemon {
     for (const resolve of waiters) resolve()
   }
 
+  const isSessionBusyWithOrder = (sessionID: string): boolean => {
+    const current = store.current()
+    for (const order of Object.values(current.orders)) {
+      if (order.sessionID === sessionID) return true
+      if (runningThreads.has(order.thread)) {
+        const job = current.jobs.find((entry) => entry.thread === order.thread)
+        if (job?.session === sessionID) return true
+      }
+    }
+    for (const job of current.jobs) {
+      if (job.session === sessionID && (job.state === "running" || runningThreads.has(job.thread))) return true
+    }
+    return false
+  }
+
   const restoreStaleWriteSessions = async () => {
     const stale = store.current().staleWriteSessions ?? []
-    if (stale.length === 0) return
+    const candidates = stale.filter((item) => !isSessionBusyWithOrder(item.sessionID))
+    if (candidates.length === 0) return
     let activeClient: OpenCodeClient
     try {
       activeClient = await getClient()
@@ -152,7 +168,9 @@ export function create(input: Dependencies): Daemon {
       return
     }
     const cleared: string[] = []
-    for (const item of stale) {
+    for (const item of candidates) {
+      // Re-check right before updating in case an auto order started on this Session while connecting.
+      if (isSessionBusyWithOrder(item.sessionID)) continue
       try {
         await activeClient.session.update({
           sessionID: item.sessionID,
@@ -168,6 +186,27 @@ export function create(input: Dependencies): Daemon {
       .mutate((current) => ({
         ...current,
         staleWriteSessions: (current.staleWriteSessions ?? []).filter((entry) => !cleared.includes(entry.sessionID)),
+      }))
+      .catch(() => {})
+  }
+
+  const flushHeldPeers = async () => {
+    const held = store.current().heldPeers ?? []
+    if (held.length === 0) return
+    const flushedIds: string[] = []
+    for (const item of held) {
+      try {
+        await input.files.write(item.noteFile, wrapPeerData(item.text))
+        flushedIds.push(item.id)
+      } catch {
+        // Keep in heldPeers until the filesystem permits writing the note.
+      }
+    }
+    if (flushedIds.length === 0) return
+    await store
+      .mutate((current) => ({
+        ...current,
+        heldPeers: (current.heldPeers ?? []).filter((entry) => !flushedIds.includes(entry.id)),
       }))
       .catch(() => {})
   }
@@ -204,7 +243,8 @@ export function create(input: Dependencies): Daemon {
       return
     }
 
-    const reason: Reason = order.phase === "reçu" || order.isNew ? "open_failed" : "failed"
+    const reason: Reason =
+      order.phase === "envoyé" ? "interrupted" : order.phase === "reçu" || order.isNew ? "open_failed" : "failed"
     if (isPermanentError(error) || exhausted) {
       const job = store.current().jobs.find((entry) => entry.thread === order.thread)
       const staleWriteSession =
@@ -445,6 +485,7 @@ export function create(input: Dependencies): Daemon {
         return false
       }
       await restoreStaleWriteSessions()
+      await flushHeldPeers()
       enqueueStoredOrders()
       schedule()
 
