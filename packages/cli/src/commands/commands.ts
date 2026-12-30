@@ -299,6 +299,32 @@ const Root = Spec.make(typeof OPENCODE_CLI_NAME === "string" ? OPENCODE_CLI_NAME
         }),
       ],
     }),
+    Spec.make("mqtt", {
+      description: "Manage the MQTT bus listener",
+      commands: [
+        Spec.make("run", { description: "Run the MQTT listener in the foreground" }),
+        Spec.make("check", { description: "Validate MQTT settings and environment without sending messages" }),
+        Spec.make("status", {
+          description: "Show MQTT listener status",
+          params: {
+            json: Flag.Boolean("json").pipe(Flag.withDescription("Output status as JSON"), Flag.withDefault(false)),
+          },
+        }),
+        Spec.make("install", {
+          description: "Install and start the systemd user unit",
+          params: {
+            force: Flag.Boolean("force").pipe(
+              Flag.withAlias("f"),
+              Flag.withDescription("Overwrite an existing different unit file after saving a copy"),
+              Flag.withDefault(false),
+            ),
+          },
+        }),
+        Spec.make("uninstall", {
+          description: "Stop and disable the systemd user unit, keeping settings, state, and archives",
+        }),
+      ],
+    }),
     Spec.make("plugin", {
       description: "Manage plugins",
       commands: [

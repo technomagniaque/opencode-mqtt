@@ -1,0 +1,138 @@
+import { readFile } from "node:fs/promises"
+import os from "node:os"
+import path from "node:path"
+import { Effect } from "effect"
+import { Service } from "@opencode/client/effect/service"
+import { OpenCode, type OpenCodeClient } from "@opencode/client/promise"
+import type { Global } from "@opencode/util/global"
+import { parse, type Settings } from "../../../mqtt/settings"
+import { requireLoopback } from "../../../mqtt/server"
+import type { Status } from "../../../mqtt/daemon"
+import { ServerConnection } from "../../../services/server-connection"
+import { ServiceConfig } from "../../../services/service-config"
+import { OPENCODE_VERSION } from "../../../version"
+
+export const SYSTEM_CONFIG_PATH = "/etc/opencode/mqtt.json"
+export const SERVICE_NAME = "opencode-mqtt.service"
+
+export type MqttPaths = {
+  userConfig: string
+  systemConfig: string
+  state: string
+  socket: string
+  unit: string
+}
+
+export type FullStatus = Omit<Status, "bus" | "jobs"> & {
+  version: string
+  address: string
+  bus: { connected: boolean; since: string | null }
+  server: { reachable: boolean; version: string | null }
+  jobs: Array<Status["jobs"][number] & { reason: Status["pending"][number]["reason"] | null }>
+}
+
+export function mqttPaths(global: Global.Interface): MqttPaths {
+  const state = path.join(global.state, "mqtt")
+  return {
+    userConfig: path.join(global.config, "mqtt.json"),
+    systemConfig: SYSTEM_CONFIG_PATH,
+    state,
+    socket: path.join(state, "mqtt.sock"),
+    unit: path.join(global.home, ".config", "systemd", "user", SERVICE_NAME),
+  }
+}
+
+export function shortHostname(): string {
+  return os.hostname().split(".", 1)[0] || "localhost"
+}
+
+export function systemTimezone(): string {
+  return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"
+}
+
+export function listenerAddress(settings: Settings): string {
+  return `${settings.listener}@${settings.host}`
+}
+
+function errorCode(error: unknown): string | undefined {
+  return typeof error === "object" && error !== null && "code" in error && typeof error.code === "string"
+    ? error.code
+    : undefined
+}
+
+async function readJsonFile(file: string, optional: boolean): Promise<unknown> {
+  let raw: string
+  try {
+    raw = await readFile(file, "utf8")
+  } catch (error) {
+    if (optional && errorCode(error) === "ENOENT") return undefined
+    throw new Error(`Could not read ${file}`)
+  }
+  try {
+    return JSON.parse(raw)
+  } catch {
+    throw new Error(`Invalid JSON in ${file}`)
+  }
+}
+
+export async function loadSettings(paths: MqttPaths): Promise<Settings> {
+  const user = await readJsonFile(paths.userConfig, false)
+  const system = await readJsonFile(paths.systemConfig, true)
+  return parse({
+    user,
+    system,
+    hostname: shortHostname(),
+    timezone: systemTimezone(),
+  })
+}
+
+export const connectLocalServer = Effect.fn("cli.mqtt.connect-local-server")(function* () {
+  const serviceConfig = yield* ServiceConfig.read()
+  if (serviceConfig.disabled === true) {
+    return yield* Effect.fail(new Error("Background service is disabled; refusing to start a private server"))
+  }
+  const resolved = yield* ServerConnection.resolve({ mismatch: "ignore" })
+  requireLoopback(resolved.endpoint.url)
+  const client: OpenCodeClient = OpenCode.make({
+    baseUrl: resolved.endpoint.url,
+    headers: Service.headers(resolved.endpoint),
+  })
+  return { url: resolved.endpoint.url, client }
+})
+
+export function buildFullStatus(input: {
+  status: Status
+  address: string
+  busSince: string | null
+  server: { reachable: boolean; version: string | null }
+}): FullStatus {
+  return {
+    v: 1,
+    version: OPENCODE_VERSION,
+    address: input.address,
+    roles: input.status.roles,
+    bus: { connected: input.status.bus.connected, since: input.busSince },
+    server: input.server,
+    jobs: input.status.jobs.map((job) => ({
+      ...job,
+      reason: input.status.pending.findLast((item) => item.thread === job.thread)?.reason ?? null,
+    })),
+    pending: input.status.pending,
+    zone: input.status.zone,
+  }
+}
+
+export async function sleepWithAbort(milliseconds: number, signal?: AbortSignal): Promise<void> {
+  if (milliseconds <= 0 || signal?.aborted) return
+  await new Promise<void>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      resolve()
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort)
+      resolve()
+    }, milliseconds)
+    signal?.addEventListener("abort", onAbort, { once: true })
+  })
+}

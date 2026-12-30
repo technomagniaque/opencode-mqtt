@@ -91,6 +91,13 @@ const Handlers = Runtime.handlers(Commands, {
     auth: () => import("./commands/handlers/mcp/auth"),
     logout: () => import("./commands/handlers/mcp/logout"),
   },
+  mqtt: {
+    run: () => import("./commands/handlers/mqtt/run"),
+    check: () => import("./commands/handlers/mqtt/check"),
+    status: () => import("./commands/handlers/mqtt/status"),
+    install: () => import("./commands/handlers/mqtt/install"),
+    uninstall: () => import("./commands/handlers/mqtt/uninstall"),
+  },
   plugin: {
     list: () => import("./commands/handlers/plugin/list"),
     add: () => import("./commands/handlers/plugin/add"),

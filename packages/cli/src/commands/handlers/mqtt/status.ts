@@ -1,0 +1,65 @@
+import { EOL } from "node:os"
+import { Effect } from "effect"
+import { Global } from "@opencode/util/global"
+import { Commands } from "../../commands"
+import { Runtime } from "../../../framework/runtime"
+import { ask } from "../../../mqtt/socket"
+import { OPENCODE_VERSION } from "../../../version"
+import { type FullStatus, listenerAddress, loadSettings, mqttPaths } from "./common"
+
+function offlineStatus(address: string, roles: { controller: boolean; zoneMaster: boolean }): FullStatus {
+  return {
+    v: 1,
+    version: OPENCODE_VERSION,
+    address,
+    roles: { agent: true, ...roles },
+    bus: { connected: false, since: null },
+    server: { reachable: false, version: null },
+    jobs: [],
+    pending: [],
+    zone: null,
+  }
+}
+
+export default Runtime.handler(
+  Commands.commands.mqtt.commands.status,
+  Effect.fn("cli.mqtt.status")(function* (input: Runtime.Input<typeof Commands.commands.mqtt.commands.status>) {
+    const global = yield* Global.Service
+    const paths = mqttPaths(global)
+    const answer = yield* Effect.promise(() => ask(paths.socket))
+
+    if (answer && typeof answer === "object") {
+      if (input.json) {
+        process.stdout.write(JSON.stringify(answer) + EOL)
+        return
+      }
+      const status = answer as FullStatus
+      process.stdout.write(
+        [
+          `listener: running (${status.address})`,
+          `version: ${status.version}`,
+          `roles: agent=true controller=${status.roles.controller} zoneMaster=${status.roles.zoneMaster}`,
+          `bus: ${status.bus.connected ? "connected" : "disconnected"}${status.bus.since ? ` since ${status.bus.since}` : ""}`,
+          `server: ${status.server.reachable ? `reachable (${status.server.version ?? "unknown"})` : "unreachable"}`,
+          `jobs: ${status.jobs.length}`,
+          `pending: ${status.pending.length}`,
+        ].join(EOL) + EOL,
+      )
+      return
+    }
+
+    const settings = yield* Effect.tryPromise(() => loadSettings(paths)).pipe(
+      Effect.catch(() => Effect.succeed(undefined)),
+    )
+    const fallback = offlineStatus(
+      settings ? listenerAddress(settings) : "",
+      settings ? settings.roles : { controller: false, zoneMaster: false },
+    )
+    process.exitCode = 1
+    if (input.json) {
+      process.stdout.write(JSON.stringify(fallback) + EOL)
+      return
+    }
+    process.stdout.write(`listener: stopped${EOL}`)
+  }),
+)
