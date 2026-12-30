@@ -155,6 +155,8 @@ export class World {
       now: () => this.now,
       sleep: (milliseconds, signal) =>
         new Promise<void>((resolve) => {
+          // Like the real one: a deadline already past does not wait for anything.
+          if (milliseconds <= 0) return resolve()
           const timer = { due: this.now + milliseconds, run: resolve }
           this.timers.add(timer)
           signal?.addEventListener("abort", () => {
@@ -223,9 +225,9 @@ export class World {
     return daemon
   }
 
-  /** A permission request from a Session the listener does not drive. */
-  announce(request: PermissionRequest) {
-    this.open.set(request.id, { request, answer: () => {} })
+  /** A permission request from a Session the listener does not drive, or from a child of one it does. */
+  announce(request: PermissionRequest, answer: (decision: string) => void = () => {}) {
+    this.open.set(request.id, { request, answer })
     this.emit({ type: "permission.asked", data: request })
   }
 
@@ -469,6 +471,7 @@ export class World {
         const data = request.order === "asc" ? [...all] : all.toReversed()
         return { data: structuredClone(data.slice(0, request.limit)), cursor: { next: null, previous: null } }
       },
+      "permission.request.list": () => ({ location, data: [...this.open.values()].map((item) => item.request) }),
       "permission.list": (request: { sessionID: string }) =>
         [...this.open.values()].map((item) => item.request).filter((item) => item.sessionID === request.sessionID),
       "permission.reply": (request: { requestID: string; decision: string }) => {
