@@ -30,7 +30,7 @@ export type MqttPaths = {
 export type FullStatus = Omit<Status, "bus" | "jobs"> & {
   version: string
   address: string
-  bus: { connected: boolean; since: string | null }
+  bus: { connected: boolean; since: string | null; outbox: number; delayed: number }
   server: { reachable: boolean; version: string | null }
   jobs: Array<Status["jobs"][number] & { reason: Status["pending"][number]["reason"] | null }>
 }
@@ -143,7 +143,12 @@ export function buildFullStatus(input: {
     version: OPENCODE_VERSION,
     address: input.address,
     roles: input.status.roles,
-    bus: { connected: input.status.bus.connected, since: input.busSince },
+    bus: {
+      connected: input.status.bus.connected,
+      since: input.busSince,
+      outbox: input.status.bus.outbox ?? 0,
+      delayed: input.status.bus.delayed ?? 0,
+    },
     server: input.server,
     jobs: input.status.jobs.map((job) => ({
       ...job,

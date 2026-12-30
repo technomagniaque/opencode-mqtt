@@ -39,8 +39,14 @@ export async function reportPeerFailure(
   reason: string,
   noteFile?: string,
 ): Promise<void> {
+  let noteWritten = noteFile !== undefined && order.rawText === undefined
   if (noteFile && order.rawText !== undefined) {
-    await ctx.files.write(noteFile, wrapPeerData(order.rawText)).catch(() => {})
+    try {
+      await ctx.files.write(noteFile, wrapPeerData(order.rawText))
+      noteWritten = true
+    } catch {
+      noteWritten = false
+    }
   }
   await ctx.store.mutate((current) => {
     const outbox = [...current.outbox]
@@ -49,21 +55,31 @@ export async function reportPeerFailure(
         outboxId: nextOutboxId(ctx.now()),
         to: ctx.settings.coordinatorAddress,
         thread: order.thread,
-        text: noteFile
-          ? `Peer message ${order.id} could not be delivered (${reason}); stored at ${noteFile}.`
-          : `Peer message ${order.id} could not be delivered (${reason}).`,
+        text:
+          noteFile && noteWritten
+            ? `Peer message ${order.id} could not be delivered (${reason}); stored at ${noteFile}.`
+            : noteFile && order.rawText !== undefined
+              ? `Peer message ${order.id} could not be delivered (${reason}); note file write failed, payload kept in state store.`
+              : `Peer message ${order.id} could not be delivered (${reason}).`,
         data: {
           kind: "peer_held",
           message_id: order.id,
           thread: order.thread,
           reason,
-          ...(noteFile ? { note: noteFile } : {}),
+          ...(noteFile && noteWritten ? { note: noteFile } : {}),
         },
       })
     }
     const orders = { ...current.orders }
     delete orders[order.id]
-    return { ...current, orders, outbox }
+    const heldPeers =
+      !noteWritten && noteFile && order.rawText !== undefined
+        ? [
+            ...(current.heldPeers ?? []).filter((entry) => entry.id !== order.id),
+            { id: order.id, thread: order.thread, from: order.from, noteFile, text: order.rawText, reason },
+          ]
+        : current.heldPeers
+    return { ...current, orders, outbox, ...(heldPeers ? { heldPeers } : {}) }
   })
   void ctx.outbox.flush().catch(() => {})
 }

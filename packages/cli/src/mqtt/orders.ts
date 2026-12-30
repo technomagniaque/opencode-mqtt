@@ -13,6 +13,7 @@ import {
   resolveOrderDirectory,
   restoreJobFromSnapshot,
   sanitizeArchiveFolders,
+  type StaleWriteSession,
   type StoreHandle,
   type StoredOrder,
   waitWhileBusy,
@@ -80,7 +81,12 @@ export async function holdOrder(
   ctx: OrderContext,
   order: StoredOrder,
   reason: Reason,
-  options: { session?: string; restoreSnapshot?: boolean; notifyText?: string } = {},
+  options: {
+    session?: string
+    restoreSnapshot?: boolean
+    notifyText?: string
+    staleWriteSession?: StaleWriteSession
+  } = {},
 ): Promise<void> {
   const target = replyTarget(order.from, ctx.settings)
   await ctx.store.mutate((current) => {
@@ -124,6 +130,7 @@ export async function holdOrder(
           ? restoreJobFromSnapshot(jobs, order.thread, order.snapshot, "held")
           : jobs.map((job) => (job.thread === order.thread ? { ...job, state: "held" } : job)),
       doneOrder: true,
+      staleWriteSession: options.staleWriteSession,
     })
   })
   void ctx.outbox.flush().catch(() => {})

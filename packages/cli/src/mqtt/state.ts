@@ -40,7 +40,7 @@ export type Pending = { id: string; thread: string; reason: Reason; session?: st
 export type Status = {
   v: 1
   roles: { agent: true; controller: boolean; zoneMaster: boolean }
-  bus: { connected: boolean }
+  bus: { connected: boolean; outbox?: number; delayed?: number }
   jobs: Job[]
   pending: Pending[]
   zone: null
@@ -68,7 +68,6 @@ export type OutgoingMessage = {
   attempts?: number
   nextAttemptAt?: number
   lastError?: string
-  abandoned?: boolean
 }
 
 export type JobSnapshot = {
@@ -106,6 +105,21 @@ export type StoredOrder = {
   snapshot?: JobSnapshot
   firstFailureAt?: number
   failureCount?: number
+  nextRetryAt?: number
+}
+
+export type StaleWriteSession = {
+  sessionID: string
+  folders: string[]
+}
+
+export type HeldPeer = {
+  id: string
+  thread: string
+  from: string
+  noteFile: string
+  text: string
+  reason: string
 }
 
 export type StoreState = {
@@ -115,6 +129,8 @@ export type StoreState = {
   orders: Record<string, StoredOrder>
   seen: string[]
   outbox: OutgoingMessage[]
+  staleWriteSessions?: StaleWriteSession[]
+  heldPeers?: HeldPeer[]
   nextSeq?: number
 }
 
@@ -126,7 +142,17 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 export function emptyStore(): StoreState {
-  return { v: 1, jobs: [], pending: [], orders: {}, seen: [], outbox: [], nextSeq: 1 }
+  return {
+    v: 1,
+    jobs: [],
+    pending: [],
+    orders: {},
+    seen: [],
+    outbox: [],
+    staleWriteSessions: [],
+    heldPeers: [],
+    nextSeq: 1,
+  }
 }
 
 export function isValidStore(value: unknown): value is StoreState {
@@ -135,6 +161,8 @@ export function isValidStore(value: unknown): value is StoreState {
   if (!Array.isArray(value.jobs) || !Array.isArray(value.pending) || !Array.isArray(value.seen)) return false
   if (!isRecord(value.orders)) return false
   if (value.outbox !== undefined && !Array.isArray(value.outbox)) return false
+  if (value.staleWriteSessions !== undefined && !Array.isArray(value.staleWriteSessions)) return false
+  if (value.heldPeers !== undefined && !Array.isArray(value.heldPeers)) return false
   return true
 }
 
@@ -150,6 +178,8 @@ export function normalizeStore(value: StoreState): StoreState {
       ...item,
       outboxId: item.outboxId ?? `out_${index}_${item.to}`,
     })),
+    staleWriteSessions: value.staleWriteSessions ?? [],
+    heldPeers: value.heldPeers ?? [],
     nextSeq: Math.max(value.nextSeq ?? 1, maxSeq + 1),
   }
 }

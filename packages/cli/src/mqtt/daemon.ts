@@ -7,6 +7,7 @@ import { evaluate, type Message } from "./message"
 import { holdOrder, type OrderContext, processOrder } from "./orders"
 import { buildReplyData, createOutboxHandle, nextOutboxId, replyTarget } from "./outbox"
 import { type PeerContext, processPeerData, reportPeerFailure } from "./peers"
+import { readOnly } from "./permissions"
 import {
   createStoreHandle,
   type Dependencies,
@@ -15,11 +16,14 @@ import {
   isPermanentError,
   isRecord,
   isValidStore,
+  type Job,
   normalizeStore,
   type Reason,
+  sanitizeArchiveFolders,
   type Status,
   type StoredOrder,
 } from "./state"
+import { isSessionNotFound } from "./turn"
 
 export type { Dependencies, Job, Pending, Reason, Relay, Status } from "./state"
 
@@ -40,8 +44,8 @@ export interface Daemon {
 }
 
 const MAX_CONCURRENT_THREADS = 2
-const MAX_TRANSIENT_ATTEMPTS = 10
 const MAX_TRANSIENT_MS = 15 * 60_000
+const MAX_TRANSIENT_BACKOFF_MS = 30_000
 
 export function create(input: Dependencies): Daemon {
   const tablePath = path.posix.join(input.state, "jobs.json")
@@ -92,6 +96,7 @@ export function create(input: Dependencies): Daemon {
     now: input.now,
     ensureHub,
     closeHub,
+    onNotice: input.onNotice,
   })
 
   const peerCtx: PeerContext = {
@@ -136,17 +141,53 @@ export function create(input: Dependencies): Daemon {
     for (const resolve of waiters) resolve()
   }
 
+  const restoreStaleWriteSessions = async () => {
+    const stale = store.current().staleWriteSessions ?? []
+    if (stale.length === 0) return
+    let activeClient: OpenCodeClient
+    try {
+      activeClient = await getClient()
+    } catch {
+      resetClient()
+      return
+    }
+    const cleared: string[] = []
+    for (const item of stale) {
+      try {
+        await activeClient.session.update({
+          sessionID: item.sessionID,
+          permissions: readOnly({ folders: item.folders, controller: input.settings.roles.controller }),
+        })
+        cleared.push(item.sessionID)
+      } catch (error) {
+        if (isSessionNotFound(error)) cleared.push(item.sessionID)
+      }
+    }
+    if (cleared.length === 0) return
+    await store
+      .mutate((current) => ({
+        ...current,
+        staleWriteSessions: (current.staleWriteSessions ?? []).filter((entry) => !cleared.includes(entry.sessionID)),
+      }))
+      .catch(() => {})
+  }
+
   const handleTransientFailure = async (order: StoredOrder, error: unknown) => {
     const now = input.now()
     const firstFailureAt = order.firstFailureAt ?? now
     const failureCount = (order.failureCount ?? 0) + 1
-    const exhausted = failureCount >= MAX_TRANSIENT_ATTEMPTS || now - firstFailureAt >= MAX_TRANSIENT_MS
+    const exhausted = now - firstFailureAt >= MAX_TRANSIENT_MS
 
     if (order.kind === "data") {
       if (isPermanentError(error) || exhausted) {
-        await reportPeerFailure(peerCtx, order, "failed", order.noteFile).catch(() => {})
+        try {
+          await reportPeerFailure(peerCtx, order, "failed", order.noteFile)
+        } catch {
+          deferredIds.add(order.id)
+        }
         return
       }
+      const nextRetryAt = now + Math.min(MAX_TRANSIENT_BACKOFF_MS, 2_000 * 2 ** Math.min(failureCount - 1, 3))
       await store
         .mutate((current) => {
           if (!Object.hasOwn(current.orders, order.id)) return current
@@ -154,7 +195,7 @@ export function create(input: Dependencies): Daemon {
             ...current,
             orders: {
               ...current.orders,
-              [order.id]: { ...current.orders[order.id]!, firstFailureAt, failureCount },
+              [order.id]: { ...current.orders[order.id]!, firstFailureAt, failureCount, nextRetryAt },
             },
           }
         })
@@ -165,9 +206,22 @@ export function create(input: Dependencies): Daemon {
 
     const reason: Reason = order.phase === "reçu" || order.isNew ? "open_failed" : "failed"
     if (isPermanentError(error) || exhausted) {
-      await holdOrder(orderCtx, order, reason, { restoreSnapshot: true }).catch(() => {})
+      const job = store.current().jobs.find((entry) => entry.thread === order.thread)
+      const staleWriteSession =
+        order.phase === "envoyé" && order.mode === "auto" && order.sessionID
+          ? {
+              sessionID: order.sessionID,
+              folders: sanitizeArchiveFolders(job, order.archive ? path.posix.dirname(order.archive) : undefined),
+            }
+          : undefined
+      try {
+        await holdOrder(orderCtx, order, reason, { restoreSnapshot: true, staleWriteSession })
+      } catch {
+        deferredIds.add(order.id)
+      }
       return
     }
+    const nextRetryAt = now + Math.min(MAX_TRANSIENT_BACKOFF_MS, 2_000 * 2 ** Math.min(failureCount - 1, 3))
     await store
       .mutate((current) => {
         if (!Object.hasOwn(current.orders, order.id)) return current
@@ -176,7 +230,7 @@ export function create(input: Dependencies): Daemon {
           jobs: current.jobs.map((job) => (job.thread === order.thread ? { ...job, state: "waiting" } : job)),
           orders: {
             ...current.orders,
-            [order.id]: { ...current.orders[order.id]!, firstFailureAt, failureCount },
+            [order.id]: { ...current.orders[order.id]!, firstFailureAt, failureCount, nextRetryAt },
           },
         }
       })
@@ -207,12 +261,20 @@ export function create(input: Dependencies): Daemon {
     }
   }
 
+  const isRunnableOrder = (id: string, now: number): boolean => {
+    if (deferredIds.has(id)) return false
+    const orders = store.current().orders
+    if (!Object.hasOwn(orders, id)) return true
+    return (orders[id]!.nextRetryAt ?? 0) <= now
+  }
+
   const schedule = () => {
+    const now = input.now()
     for (const [thread, list] of queues) {
       if (runningThreads.size >= MAX_CONCURRENT_THREADS) break
       if (runningThreads.has(thread) || list.length === 0) continue
       const nextId = list[0]!
-      if (deferredIds.has(nextId)) continue
+      if (!isRunnableOrder(nextId, now)) continue
       runningThreads.add(thread)
       void processItem(nextId).finally(() => {
         runningThreads.delete(thread)
@@ -382,6 +444,7 @@ export function create(input: Dependencies): Daemon {
       } catch {
         return false
       }
+      await restoreStaleWriteSessions()
       enqueueStoredOrders()
       schedule()
 
@@ -432,8 +495,9 @@ export function create(input: Dependencies): Daemon {
     },
 
     idle() {
+      const now = input.now()
       if (runningThreads.size === 0) {
-        const hasRunnable = [...queues.values()].some((list) => list.length > 0 && !deferredIds.has(list[0]!))
+        const hasRunnable = [...queues.values()].some((list) => list.length > 0 && isRunnableOrder(list[0]!, now))
         if (!hasRunnable) return Promise.resolve()
         schedule()
         if (runningThreads.size === 0) return Promise.resolve()
@@ -446,11 +510,32 @@ export function create(input: Dependencies): Daemon {
     async status() {
       await store.serialize(store.reloadIfDirty).catch(() => {})
       const current = store.current()
+      const jobs: Job[] = structuredClone(current.jobs)
+      const knownThreads = new Set(jobs.map((job) => job.thread))
+      for (const order of Object.values(current.orders)) {
+        if (order.kind !== "order" || knownThreads.has(order.thread)) continue
+        knownThreads.add(order.thread)
+        jobs.push({
+          thread: order.thread,
+          direction: "in",
+          owner: order.owner ?? "",
+          peer: order.from,
+          session: order.sessionID ?? "",
+          ...(order.title ? { title: order.title } : {}),
+          mode: order.mode,
+          turns: 0,
+          maxTurns: input.settings.maxTurns,
+          state: runningThreads.has(order.thread) ? "running" : "waiting",
+          since: new Date(order.firstFailureAt ?? order.sentAt ?? input.now()).toISOString(),
+          relays: [],
+        })
+      }
+      const delayed = current.outbox.filter((item) => (item.attempts ?? 0) > 0).length
       return {
         v: 1,
         roles: { agent: true, ...input.settings.roles },
-        bus: { connected: hubConnected },
-        jobs: structuredClone(current.jobs),
+        bus: { connected: hubConnected, outbox: current.outbox.length, delayed },
+        jobs,
         pending: structuredClone(current.pending),
         zone: null,
       }

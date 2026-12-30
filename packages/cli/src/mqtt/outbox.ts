@@ -7,13 +7,14 @@ import {
   type OutgoingMessage,
   type Pending,
   type Reason,
+  type StaleWriteSession,
   type StoreHandle,
   type StoredOrder,
   type StoreState,
 } from "./state"
 
 const MAX_REPLY_CHARS = 24_000
-const MAX_OUTBOX_ATTEMPTS = 8
+const MAX_BACKOFF_MS = 300_000
 
 export function nextOutboxId(now: number): string {
   return `out_${now}_${randomBytes(4).toString("hex")}`
@@ -74,6 +75,7 @@ export function pushReplyAndAlert(
     jobUpdate?: (jobs: Job[]) => Job[]
     doneOrder?: boolean
     updateOrder?: (order: StoredOrder) => StoredOrder
+    staleWriteSession?: StaleWriteSession
   },
 ): StoreState {
   const outbox = [...current.outbox]
@@ -94,12 +96,21 @@ export function pushReplyAndAlert(
   } else if (params.updateOrder && Object.hasOwn(orders, params.orderId)) {
     orders[params.orderId] = params.updateOrder(orders[params.orderId]!)
   }
+  const staleWriteSessions = params.staleWriteSession
+    ? [
+        ...(current.staleWriteSessions ?? []).filter(
+          (entry) => entry.sessionID !== params.staleWriteSession!.sessionID,
+        ),
+        params.staleWriteSession,
+      ]
+    : current.staleWriteSessions
   return {
     ...current,
     jobs,
     pending,
     orders,
     outbox,
+    ...(staleWriteSessions ? { staleWriteSessions } : {}),
   }
 }
 
@@ -112,8 +123,10 @@ export function createOutboxHandle(input: {
   now: () => number
   ensureHub: () => Promise<Hub | undefined>
   closeHub: () => Promise<void>
+  onNotice?: (message: string) => void
 }): OutboxHandle {
   let outboxChain = Promise.resolve(true)
+  let announcedDelayed = false
 
   const flush = (): Promise<boolean> => {
     const run = outboxChain.then(async () => {
@@ -123,7 +136,7 @@ export function createOutboxHandle(input: {
         return false
       }
       const now = input.now()
-      const ready = input.store.current().outbox.filter((item) => !item.abandoned && (item.nextAttemptAt ?? 0) <= now)
+      const ready = input.store.current().outbox.filter((item) => (item.nextAttemptAt ?? 0) <= now)
       for (const item of ready) {
         const activeHub = await input.ensureHub()
         if (!activeHub) return false
@@ -140,10 +153,9 @@ export function createOutboxHandle(input: {
             return false
           }
           const attempts = (item.attempts ?? 0) + 1
-          const abandoned = attempts >= MAX_OUTBOX_ATTEMPTS
-          const delayMs = Math.min(300_000, 30_000 * 2 ** (attempts - 1))
+          const delayMs = Math.min(MAX_BACKOFF_MS, 30_000 * 2 ** Math.min(attempts - 1, 4))
           try {
-            await input.store.mutate((current) => ({
+            const nextStore = await input.store.mutate((current) => ({
               ...current,
               outbox: current.outbox.map((entry) =>
                 entry.outboxId === item.outboxId
@@ -152,21 +164,30 @@ export function createOutboxHandle(input: {
                       attempts,
                       nextAttemptAt: input.now() + delayMs,
                       lastError: errorText(error),
-                      abandoned,
                     }
                   : entry,
               ),
             }))
+            if (!announcedDelayed) {
+              announcedDelayed = true
+              const delayed = nextStore.outbox.filter((entry) => (entry.attempts ?? 0) > 0).length
+              input.onNotice?.(
+                `MQTT send refused; keeping ${delayed} message(s) in outbox and retrying up to every 5 minutes.`,
+              )
+            }
           } catch {
             return false
           }
           continue
         }
         try {
-          await input.store.mutate((current) => ({
+          const nextStore = await input.store.mutate((current) => ({
             ...current,
             outbox: current.outbox.filter((entry) => entry.outboxId !== item.outboxId),
           }))
+          if (nextStore.outbox.every((entry) => (entry.attempts ?? 0) === 0)) {
+            announcedDelayed = false
+          }
         } catch {
           return false
         }
