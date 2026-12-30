@@ -224,3 +224,65 @@ test("an identifier that is also a property of every object is not lost", async 
   await world.deliver(daemon, order("constructor", { thread: "thread-9" }))
   expect(world.runs("constructor")).toHaveLength(1)
 })
+
+describe("limits on retries", () => {
+  test("an answer the hub refuses for an hour, its broker away, is sent once the broker is back", async () => {
+    const { world, daemon } = await started()
+    let away = true
+    world.refuse = (call) => {
+      // The hub answers the same tool error for a broker that is away and for an address it will never accept.
+      if (call === "hub.send" && away) throw new Error("hub not connected to the broker")
+    }
+    world.inbox.push(order("a"))
+    for (let round = 0; round < 60; round++) {
+      await world.pass(daemon)
+      world.now += MINUTE
+    }
+    expect(world.runs("a")).toHaveLength(1)
+    away = false
+    for (let round = 0; round < 60; round++) {
+      await world.pass(daemon)
+      world.now += MINUTE
+    }
+    expect(world.answers("a")).toMatchObject([{ data: { ok: true } }])
+  })
+
+  test("a server away for one minute does not set the order aside", async () => {
+    const { world, daemon } = await started()
+    let away = true
+    world.refuse = (call) => {
+      if (call === "client.open" && away) throw Object.assign(new Error("refused"), { code: "ECONNREFUSED" })
+    }
+    world.inbox.push(order("a"))
+    // The listener makes a pass every two seconds.
+    for (let round = 0; round < 30; round++) {
+      await world.pass(daemon)
+      world.now += 2_000
+    }
+    away = false
+    for (let round = 0; round < 5; round++) {
+      await world.pass(daemon)
+      world.now += MINUTE
+    }
+    expect(world.answers("a")).toMatchObject([{ data: { ok: true } }])
+  })
+
+  test("an order that cannot be set aside, the disk full, is not tried again without a pause", async () => {
+    const { world, daemon } = await started()
+    let full = false
+    let attempts = 0
+    world.refuse = (call) => {
+      if (call === "session.switchModel") {
+        full = true
+        attempts++
+        // Stops the loop, so that this test ends.
+        if (attempts > 50) full = false
+        throw { _tag: "InvalidRequestError", message: "unknown model" }
+      }
+      if (full && call.startsWith("files.write")) throw Object.assign(new Error("disk full"), { code: "ENOSPC" })
+    }
+    world.inbox.push(order("a"))
+    await world.pass(daemon)
+    expect(attempts).toBeLessThan(5)
+  })
+})
