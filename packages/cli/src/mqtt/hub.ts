@@ -232,7 +232,7 @@ export async function connect(input: {
     async peek(wait) {
       const args: Record<string, unknown> = { peek: true, limit: 1 }
       const timeoutMs = wait !== undefined ? (Math.max(wait, 0) + 30) * 1_000 : DEFAULT_TIMEOUT_MS
-      if (wait !== undefined) args.wait = wait
+      if (wait !== undefined) args.wait_seconds = wait
       const result = await callTool("agent_inbox", args, timeoutMs)
       return parseInboxMessage(result)
     },

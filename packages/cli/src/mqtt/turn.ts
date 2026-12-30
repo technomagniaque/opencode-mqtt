@@ -1,5 +1,6 @@
 import type {
   ExperimentalJobListOutput,
+  FormInfo,
   OpenCodeClient,
   PermissionRequest,
   SessionMessageIdle,
@@ -41,10 +42,12 @@ export async function ensureMcpServer(
   client: OpenCodeClient,
   settings: Settings,
   directory: string,
+  onNotice?: (message: string) => void,
 ): Promise<{ added: boolean; alreadyPresent: boolean }> {
   const list = await client.mcp.list({ location: { directory } })
   // Never replace an existing server with the same name.
   if (list.data.some((entry) => entry.name === "mqtt")) {
+    onNotice?.(`MCP server "mqtt" already exists for ${directory}; keeping existing configuration.`)
     return { added: false, alreadyPresent: true }
   }
   await client.experimental.mcp.add({
@@ -164,20 +167,25 @@ export type TurnWatcher = {
 export function startTurnWatcher(input: {
   client: OpenCodeClient
   sessionID: string
+  directory: string
   sleep: (milliseconds: number, signal?: AbortSignal) => Promise<void>
 }): TurnWatcher {
   const controller = new AbortController()
-  const owned = new Map<string, Promise<boolean>>([[input.sessionID, Promise.resolve(true)]])
+  const owned = new Map<string, boolean>([[input.sessionID, true]])
 
-  const ownsSession = (targetID: string): Promise<boolean> => {
+  const ownsSession = async (targetID: string): Promise<boolean> => {
     const cached = owned.get(targetID)
-    if (cached) return cached
-    const lookup = input.client.session.get({ sessionID: targetID }).then(
-      (session) => (session.parentID ? ownsSession(session.parentID) : false),
-      () => false,
-    )
-    owned.set(targetID, lookup)
-    return lookup
+    if (cached !== undefined) return cached
+    try {
+      const session = await input.client.session.get({ sessionID: targetID })
+      const result = session.parentID ? await ownsSession(session.parentID) : false
+      owned.set(targetID, result)
+      return result
+    } catch (error) {
+      // Cache permanent absence, never transient read failures.
+      if (isSessionNotFound(error)) owned.set(targetID, false)
+      return false
+    }
   }
 
   const rejectPermission = async (request: PermissionRequest) => {
@@ -192,7 +200,7 @@ export function startTurnWatcher(input: {
       .catch(() => {})
   }
 
-  const cancelForm = async (form: { id: string; sessionID: string }) => {
+  const cancelForm = async (form: Pick<FormInfo, "id" | "sessionID">) => {
     // Global forms belong to MCP elicitations on the shared server and may belong to another client.
     if (form.sessionID === "global") return
     if (!(await ownsSession(form.sessionID))) return
@@ -205,11 +213,26 @@ export function startTurnWatcher(input: {
       .catch(() => {})
   }
 
+  const listOpenPermissions = async (): Promise<PermissionRequest[]> => {
+    try {
+      const response = await input.client.permission.request.list({ location: { directory: input.directory } })
+      return response.data
+    } catch {
+      return await input.client.permission.list({ sessionID: input.sessionID }).catch(() => [])
+    }
+  }
+
+  const listOpenForms = async (): Promise<FormInfo[]> => {
+    try {
+      const response = await input.client.form.list({ location: { directory: input.directory } })
+      return response.data
+    } catch {
+      return await input.client.session.form.list({ sessionID: input.sessionID }).catch(() => [])
+    }
+  }
+
   const sweep = async () => {
-    const [permissions, forms] = await Promise.all([
-      input.client.permission.list({ sessionID: input.sessionID }).catch(() => []),
-      input.client.session.form.list({ sessionID: input.sessionID }).catch(() => []),
-    ])
+    const [permissions, forms] = await Promise.all([listOpenPermissions(), listOpenForms()])
     await Promise.all([...permissions.map(rejectPermission), ...forms.map(cancelForm)])
   }
 
@@ -222,8 +245,10 @@ export function startTurnWatcher(input: {
   }
 
   const run = async () => {
-    let firstAttempt = true
+    let attempt = 0
     while (!controller.signal.aborted) {
+      const reconnect = attempt > 0
+      attempt++
       const stream = input.client.event.subscribe({ signal: controller.signal })[Symbol.asyncIterator]()
       try {
         const first = await stream.next()
@@ -234,8 +259,7 @@ export function startTurnWatcher(input: {
           await input.sleep(WATCH_RETRY_MS, controller.signal)
           continue
         }
-        if (!firstAttempt) await sweep()
-        firstAttempt = false
+        if (reconnect) await sweep()
         let current: IteratorResult<typeof first.value> = first
         while (!controller.signal.aborted && !current.done) {
           const event = current.value
@@ -281,18 +305,27 @@ export async function waitForTurn(input: {
   now: () => number
   sleep: (milliseconds: number, signal?: AbortSignal) => Promise<void>
 }): Promise<TurnResult> {
+  // Check stored history first: a turn that finished while the listener was down must not be timed out.
+  const recorded = await findTurnOutcome(input.client, input.sessionID, input.messageID).catch(() => undefined)
+  if (recorded) return { kind: "done", ...recorded }
+
   const deadline = input.since + input.timeoutSeconds * 1_000
   const deadlineAbort = new AbortController()
   let finished = false
 
   const waitLoop = (async (): Promise<TurnResult> => {
     while (!finished) {
+      const outcome = await findTurnOutcome(input.client, input.sessionID, input.messageID).catch(() => undefined)
+      if (outcome) {
+        finished = true
+        return { kind: "done", ...outcome }
+      }
       try {
         await input.client.experimental.session.wait({ sessionID: input.sessionID })
-        const outcome = await findTurnOutcome(input.client, input.sessionID, input.messageID)
-        if (outcome) {
+        const settled = await findTurnOutcome(input.client, input.sessionID, input.messageID)
+        if (settled) {
           finished = true
-          return { kind: "done", ...outcome }
+          return { kind: "done", ...settled }
         }
       } catch {
         if (finished) break
@@ -315,6 +348,9 @@ export async function waitForTurn(input: {
 
   finished = true
   deadlineAbort.abort()
+  const lateCheck = await findTurnOutcome(input.client, input.sessionID, input.messageID).catch(() => undefined)
+  if (lateCheck) return { kind: "done", ...lateCheck }
+
   await input.client.session.interrupt({ sessionID: input.sessionID }).catch(() => {})
   await cancelBackgroundJobs(input.client, input.sessionID, input.directory, input.since)
 
