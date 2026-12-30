@@ -45,7 +45,10 @@ export type Status = {
 }
 
 export interface Daemon {
-  /** Finishes what a previous process left behind. Call once, before anything else. */
+  /**
+   * Reads the state and picks up what a previous process left behind, without waiting for it to end. Call once, before
+   * anything else. Rejects, touching nothing, when the state comes from a later version.
+   */
   start(): Promise<void>
   /**
    * Opens the hub if needed, sends the answers still owed, then takes every waiting message and starts its work without

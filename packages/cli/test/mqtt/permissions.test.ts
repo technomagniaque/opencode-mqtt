@@ -17,7 +17,7 @@ function effect(rules: Rule[], action: string, resource = "x") {
 const archive = "/state/exports/ses_1"
 
 describe("a read-only turn", () => {
-  const rules = readOnly({ archive })
+  const rules = readOnly({ folders: [archive] })
   test.each([
     ["read", "src/a.ts"],
     ["read", ".env.example"],
@@ -43,12 +43,12 @@ describe("a read-only turn", () => {
     ["a_tool_of_a_later_version", "*"],
   ])("denies %s %s", (action, resource) => expect(effect(rules, action, resource)).toBe("deny"))
   test("allows no outside folder without an archive", () => {
-    expect(effect(readOnly({}), "external_directory", `${archive}/session.md`)).toBe("deny")
+    expect(effect(readOnly({ folders: [] }), "external_directory", `${archive}/session.md`)).toBe("deny")
   })
 })
 
 describe("a write turn", () => {
-  const rules = write({ archive, externalDirectories: ["/shared"] })
+  const rules = write({ folders: [archive, "/shared"] })
   test.each([
     ["shell", "make"],
     ["edit", "a.ts"],
@@ -69,7 +69,7 @@ describe("a write turn", () => {
 })
 
 test("nothing is ever left to ask", () => {
-  const rules = [...readOnly({ archive }), ...write({ externalDirectories: [] })]
+  const rules = [...readOnly({ folders: [archive] }), ...write({ folders: [] })]
   expect(rules.length).toBeGreaterThan(0)
   expect(rules.filter((rule) => rule.effect === "ask")).toEqual([])
 })

@@ -104,7 +104,7 @@ test("the command lists its actions", async () => {
 test("the listener depends on nothing new, and never on the server's internals", async () => {
   const root = path.resolve(import.meta.dir, "../../src")
   const imports = new Set<string>()
-  for await (const file of new Bun.Glob("{mqtt,commands/handlers/mqtt}/**/*.ts").scan({ cwd: root })) {
+  for await (const file of new Bun.Glob("**/mqtt/**/*.ts").scan({ cwd: root })) {
     const source = await Bun.file(path.join(root, file)).text()
     for (const match of source.matchAll(/(?:from|import\()\s*["']([^."'][^"']*)["']/g)) imports.add(match[1]!)
   }

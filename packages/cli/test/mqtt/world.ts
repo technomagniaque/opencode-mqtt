@@ -38,7 +38,7 @@ export function settings(overrides: Partial<Settings> = {}): Settings {
     maxTurns: 12,
     warnTurns: 5,
     maxRelays: 2,
-    timezone: "America/Toronto",
+    timezone: "America/New_York",
     ...overrides,
   }
 }
@@ -112,6 +112,8 @@ export class World {
   connected = true
   /** Throws for a call that should fail; runs before it takes effect. */
   refuse?: (call: string) => void
+  /** Holds prompts in the server's inbox, not yet part of the conversation, until it resolves. */
+  gate?: Promise<void>
   /** Stands for the model: returns the answer. */
   turn: (turn: Turn) => Promise<string> = async (turn) => `done: ${turn.text}`
 
@@ -122,6 +124,7 @@ export class World {
   private readonly forms = new Map<string, { id: string; sessionID: string; title: string; done: () => void }>()
   private readonly waiting = new Map<string, Set<() => void>>()
   private readonly stops = new Map<string, () => void>()
+  private readonly queued = new Map<string, { sessionID: string; id: string }>()
   private count = 0
   private stamp = 0
 
@@ -333,6 +336,9 @@ export class World {
   private async run(sessionID: string, id: string, text: string) {
     const stopped = Promise.withResolvers<"stopped">()
     this.stops.set(sessionID, () => stopped.resolve("stopped"))
+    if (this.gate) await this.gate
+    this.queued.delete(id)
+    this.push(sessionID, { id, type: "user", text })
     this.emit({ type: "session.execution.started", data: { sessionID } })
     this.emit({ type: "session.inbox.delivered", data: { sessionID, inboxID: id } })
     const outcome = await Promise.race([
@@ -429,7 +435,7 @@ export class World {
           permissions: structuredClone(found.permissions),
           model: found.model ? `${found.model.providerID}/${found.model.id}` : "",
         })
-        this.push(request.sessionID, { id: request.id, type: "user", text: request.text })
+        this.queued.set(request.id, { sessionID: request.sessionID, id: request.id })
         this.active.add(request.sessionID)
         setImmediate(() => void this.run(request.sessionID, request.id, request.text))
         return item
@@ -439,7 +445,8 @@ export class World {
         this.stops.get(request.sessionID)?.()
         return { interrupted: this.active.has(request.sessionID) }
       },
-      "session.inbox.list": () => [],
+      "session.inbox.list": (request: { sessionID: string }) =>
+        [...this.queued.values()].filter((item) => item.sessionID === request.sessionID),
       "session.inbox.cancel": () => undefined,
       "session.message.get": (request: { sessionID: string; messageID: string }) => {
         session(request.sessionID)
