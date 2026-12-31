@@ -116,7 +116,11 @@ describe("what the state shows", () => {
 
   const failures: Array<[string, Output, string]> = [
     ["no program", { ok: false, stdout: "", stderr: "", error: "not found", timedOut: false }, "could not be started"],
-    ["a program without the mqtt commands", output("Usage: opencode", 1, "Unknown command: mqtt"), "does not have the MQTT commands"],
+    [
+      "a program without the mqtt commands",
+      output("Usage: opencode", 1, "Unknown command: mqtt"),
+      "does not have the MQTT commands",
+    ],
     ["invalid JSON", output("{"), "could not be read"],
     ["JSON that is not a state", output("[]"), "could not be read"],
     ["an unknown version", output(JSON.stringify(status({ v: 2 }))), "newer"],
@@ -137,7 +141,14 @@ describe("what the state shows", () => {
   })
 
   test("fields of the wrong type do not break the view", async () => {
-    const wrong = { address: 5, roles: null, bus: "x", server: [], jobs: [null, 3, { thread: {}, relays: 4 }], pending: {} }
+    const wrong = {
+      address: 5,
+      roles: null,
+      bus: "x",
+      server: [],
+      jobs: [null, 3, { thread: {}, relays: 4 }],
+      pending: {},
+    }
     for (const command of ["status", "jobs", "pending", "settings"]) {
       const app = await open(command, (args) => (args.includes("status") ? json(wrong) : output("")))
       expect(() => app.render()).not.toThrow()
@@ -185,10 +196,12 @@ describe("jobs and waiting orders", () => {
 })
 
 describe("hostile text", () => {
-  const hostile = '$(touch /tmp/x); `id` && <img src=x onerror=1> **b**'
+  const hostile = "$(touch /tmp/x); `id` && <img src=x onerror=1> **b**"
 
   test("is shown as plain text and never reaches a command", async () => {
-    const app = await open("jobs", () => json({ address: hostile, jobs: [job({ title: hostile, thread: hostile, owner: hostile })] }))
+    const app = await open("jobs", () =>
+      json({ address: hostile, jobs: [job({ title: hostile, thread: hostile, owner: hostile })] }),
+    )
     expect(words(app.render())).toContain(hostile)
     expect(nodes(app.render()).some((node) => ["markdown", "rich", "genUi"].includes(node.type))).toBe(false)
     expect(JSON.stringify(app.runs)).not.toContain("touch")
@@ -211,10 +224,13 @@ describe("hostile text", () => {
 })
 
 describe("check", () => {
-  const report = "address: opencode-wake@example\ncoordinators: 1\npeers: 2\nroles: agent=true controller=false zoneMaster=false\nlistener: stopped\nwarning: Shared background server is not running\n"
+  const report =
+    "address: opencode-wake@example\ncoordinators: 1\npeers: 2\nroles: agent=true controller=false zoneMaster=false\nlistener: stopped\nwarning: Shared background server is not running\n"
 
   test("runs only when asked and shows each point", async () => {
-    const app = await open("check", (args) => (args.includes("check") ? output(report, 1, "error: Invalid setting: model\n") : json()))
+    const app = await open("check", (args) =>
+      args.includes("check") ? output(report, 1, "error: Invalid setting: model\n") : json(),
+    )
     expect(app.runs.filter((run) => run.args[1] === "check")).toHaveLength(1)
     app.tick()
     await app.settle()
@@ -237,7 +253,8 @@ describe("check", () => {
 })
 
 describe("starting and stopping", () => {
-  const changes = (app: ReturnType<typeof start>) => app.runs.filter((run) => ["install", "uninstall"].includes(run.args[1]!))
+  const changes = (app: ReturnType<typeof start>) =>
+    app.runs.filter((run) => ["install", "uninstall"].includes(run.args[1]!))
 
   test.each([
     ["start", "install", "opencode-mqtt.service"],
@@ -277,7 +294,11 @@ describe("starting and stopping", () => {
   })
 
   test("a refusal is shown, and never forced", async () => {
-    const app = await open("start", (args) => (args[1] === "install" ? output("", 1, "Refusing to overwrite existing different unit at /x; pass --force.\n") : json()))
+    const app = await open("start", (args) =>
+      args[1] === "install"
+        ? output("", 1, "Refusing to overwrite existing different unit at /x; pass --force.\n")
+        : json(),
+    )
     app.press("mqtt-confirm")
     await app.settle()
     expect(shown(app)).toContain("Refusing to overwrite")
@@ -293,7 +314,14 @@ describe("starting and stopping", () => {
 })
 
 describe("settings and roles", () => {
-  const answer = (args: string[]) => (args[0] === "debug" ? output("/home/user/.config/opencode\n") : args[1] === "settings" ? output("USAGE\n", 1) : args[1] === "check" ? output("coordinators: 1\npeers: 2\n") : json())
+  const answer = (args: string[]) =>
+    args[0] === "debug"
+      ? output("/home/user/.config/opencode\n")
+      : args[1] === "settings"
+        ? output("USAGE\n", 1)
+        : args[1] === "check"
+          ? output("coordinators: 1\npeers: 2\n")
+          : json()
 
   test("with a command line that has no `mqtt settings`, the file is shown and can be opened", async () => {
     const app = await open("settings", answer)
@@ -305,13 +333,22 @@ describe("settings and roles", () => {
   test("no control writes anything, a role above all", async () => {
     const app = await open("settings", answer)
     const inputs = ["switch", "checkbox", "field", "select", "segmented", "slider", "radio", "listbox"]
-    for (const tree of [app.render(), app.renderPage("mqtt"), app.renderPage("zone"), app.renderPanel("mqtt"), app.renderPanel("zone")]) {
+    for (const tree of [
+      app.render(),
+      app.renderPage("mqtt"),
+      app.renderPage("zone"),
+      app.renderPanel("mqtt"),
+      app.renderPanel("zone"),
+    ]) {
       expect(nodes(tree).filter((node) => inputs.includes(node.type))).toEqual([])
     }
   })
 
   test("the only commands the plugin knows", () => {
-    const source = readdirSync(PLUGIN).filter((name) => name.endsWith(".js")).map((name) => readFileSync(path.join(PLUGIN, name), "utf8")).join("\n")
+    const source = readdirSync(PLUGIN)
+      .filter((name) => name.endsWith(".js"))
+      .map((name) => readFileSync(path.join(PLUGIN, name), "utf8"))
+      .join("\n")
     const lists = [...source.matchAll(/args: (\[[^\]]*\])/g)].map((match) => match[1])
     expect(lists.sort()).toEqual([
       '["debug", "paths", "config"]',
@@ -346,12 +383,25 @@ describe("the settings in use", () => {
     },
     error: null,
   }
-  const answer = (value: unknown, code = 0) => (args: string[]) =>
-    args[1] === "settings" ? output(JSON.stringify(value), code) : args[1] === "check" ? output("coordinators: 7\n") : json()
+  const answer =
+    (value: unknown, code = 0) =>
+    (args: string[]) =>
+      args[1] === "settings"
+        ? output(JSON.stringify(value), code)
+        : args[1] === "check"
+          ? output("coordinators: 7\n")
+          : json()
 
   test("show folders, models, controllers, peers and which file decides", async () => {
     const app = await open("settings", answer(inUse))
-    for (const text of ["/work/other", "/work/shared", "test/second", "agent-lead", "agent-friend", "/etc/opencode/mqtt.json"]) {
+    for (const text of [
+      "/work/other",
+      "/work/shared",
+      "test/second",
+      "agent-lead",
+      "agent-friend",
+      "/etc/opencode/mqtt.json",
+    ]) {
       expect(shown(app)).toContain(text)
     }
     app.press("mqtt-reveal")
@@ -380,15 +430,23 @@ describe("the settings in use", () => {
   })
 
   test("without a system file, says that the roles are off", async () => {
-    const files = { ...inUse.files, system: { ...inUse.files.system, exists: false }, roles: null, coordinators: "user" }
+    const files = {
+      ...inUse.files,
+      system: { ...inUse.files.system, exists: false },
+      roles: null,
+      coordinators: "user",
+    }
     expect(shown(await open("settings", answer({ ...inUse, files })))).toContain("roles stay off")
   })
 })
 
 describe("releasing a thread", () => {
-  const owned = (extra?: Record<string, unknown>) => json({ can: ["release"], jobs: [job({ thread: "t-1", owner: "agent-lead", state: "idle", ...extra })] })
-  const releases = (app: ReturnType<typeof start>) => app.runs.filter((run) => run.args[1] === "release").map((run) => run.args)
-  const button = (app: ReturnType<typeof start>) => nodes(app.render()).find((node) => node.props.key === "mqtt-release-0")
+  const owned = (extra?: Record<string, unknown>) =>
+    json({ can: ["release"], jobs: [job({ thread: "t-1", owner: "agent-lead", state: "idle", ...extra })] })
+  const releases = (app: ReturnType<typeof start>) =>
+    app.runs.filter((run) => run.args[1] === "release").map((run) => run.args)
+  const button = (app: ReturnType<typeof start>) =>
+    nodes(app.render()).find((node) => node.props.key === "mqtt-release-0")
 
   test("a person confirms, then it runs once and the state is read again", async () => {
     const app = await open("jobs", () => owned())
@@ -427,7 +485,9 @@ describe("releasing a thread", () => {
   })
 
   test("a refusal is shown", async () => {
-    const app = await open("jobs", (args) => (args[1] === "release" ? output("", 1, "A job that can write is running.\n") : owned()))
+    const app = await open("jobs", (args) =>
+      args[1] === "release" ? output("", 1, "A job that can write is running.\n") : owned(),
+    )
     button(app)!.props.onPress({})
     app.press("mqtt-confirm")
     await app.settle()
@@ -452,7 +512,8 @@ describe("releasing a thread", () => {
 })
 
 describe("stopping while jobs are running", () => {
-  const running = (count: number) => () => json({ jobs: [...Array.from({ length: count }, () => job({ state: "running" })), job({ state: "idle" })] })
+  const running = (count: number) => () =>
+    json({ jobs: [...Array.from({ length: count }, () => job({ state: "running" })), job({ state: "idle" })] })
 
   test.each([
     [1, "1 job is running"],
@@ -538,11 +599,28 @@ describe("menus and languages", () => {
   })
 
   test.each(["en", "fr"])("no message is missing in any view (%s)", async (locale) => {
-    const reasons = ["busy", "interrupted", "session_missing", "open_failed", "relay_limit", "relay_export", "timeout", "failed", "thread_owned_by_other", "invalid_order"]
-    const jobs = ["idle", "running", "waiting", "held"].map((state, index) => job({ state, thread: `t${index}`, mode: index ? "auto" : "plan", reason: reasons[index] }))
+    const reasons = [
+      "busy",
+      "interrupted",
+      "session_missing",
+      "open_failed",
+      "relay_limit",
+      "relay_export",
+      "timeout",
+      "failed",
+      "thread_owned_by_other",
+      "invalid_order",
+    ]
+    const jobs = ["idle", "running", "waiting", "held"].map((state, index) =>
+      job({ state, thread: `t${index}`, mode: index ? "auto" : "plan", reason: reasons[index] }),
+    )
     const pending = reasons.map((reason, index) => ({ id: `m${index}`, thread: "t", reason }))
     for (const command of ["status", "jobs", "pending", "check", "settings", "start", "stop", "zone"]) {
-      const app = await open(command, (args) => (args.includes("status") ? json({ jobs, pending }) : output("listener: running\npeers: 1\n")), locale)
+      const app = await open(
+        command,
+        (args) => (args.includes("status") ? json({ jobs, pending }) : output("listener: running\npeers: 1\n")),
+        locale,
+      )
       app.render()
       if (app.dialog!.id === "confirm") {
         app.press("mqtt-confirm")

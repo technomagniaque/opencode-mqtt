@@ -58,7 +58,12 @@ function loader(modules: Record<string, unknown>, task: unknown) {
       if (!name.startsWith("./")) throw new Error(`The plugin asked for an unknown module: ${name}`)
       return load(path.join(path.dirname(file), name.endsWith(".js") ? name : `${name}.js`))
     }
-    new Function("require", "module", "exports", "task", readFileSync(file, "utf8"))(require, module, module.exports, task)
+    new Function("require", "module", "exports", "task", readFileSync(file, "utf8"))(
+      require,
+      module,
+      module.exports,
+      task,
+    )
     return module.exports
   }
   return (name: string) => load(path.join(PLUGIN, name))
@@ -98,7 +103,8 @@ export function start(options: { locale?: string; answer?: (args: string[]) => O
     },
     cancel: (handle: number) => timers.delete(handle),
   }
-  const isNode = (value: any): value is Node => value && typeof value === "object" && typeof value.type === "string" && Array.isArray(value.children)
+  const isNode = (value: any): value is Node =>
+    value && typeof value === "object" && typeof value.type === "string" && Array.isArray(value.children)
   const ui = new Proxy({} as Record<string, unknown>, {
     get: (_, type: string) => (first: any, second: any) => {
       const text = typeof first === "string"
@@ -171,7 +177,9 @@ export function start(options: { locale?: string; answer?: (args: string[]) => O
       Reveal: (file: string) => revealed.push(file),
     },
     Toast: { Error: (...args: string[]) => toasts.push(args) },
-    Console: Object.fromEntries(["Log", "Warn", "Error"].map((name) => [name, (...args: any[]) => logs.push(args.join(" "))])),
+    Console: Object.fromEntries(
+      ["Log", "Warn", "Error"].map((name) => [name, (...args: any[]) => logs.push(args.join(" "))]),
+    ),
   }
   const ctx: Record<string, any> = {
     id: "mqtt",
@@ -190,10 +198,7 @@ export function start(options: { locale?: string; answer?: (args: string[]) => O
       return { Refresh() {}, Withdraw() {} }
     }
   }
-  const load = loader(
-    { "@opencode/plugin": { defineWindow: (setup: unknown) => setup }, "@opencode/ui": ui },
-    task,
-  )
+  const load = loader({ "@opencode/plugin": { defineWindow: (setup: unknown) => setup }, "@opencode/ui": ui }, task)
   load("init.js")(ctx)
 
   const view = {
