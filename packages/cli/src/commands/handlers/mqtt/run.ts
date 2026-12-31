@@ -6,7 +6,7 @@ import { Commands } from "../../commands"
 import { Runtime } from "../../../framework/runtime"
 import { create } from "../../../mqtt/daemon"
 import { connect } from "../../../mqtt/hub"
-import { AlreadyRunning, listen } from "../../../mqtt/socket"
+import { AlreadyRunning, listen, type Listener } from "../../../mqtt/socket"
 import { files } from "../../../mqtt/store"
 import {
   buildFullStatus,
@@ -133,10 +133,27 @@ const handler = Effect.fn("cli.mqtt.run")(function* () {
         const onSignal = () => stop.abort()
         process.once("SIGINT", onSignal)
         process.once("SIGTERM", onSignal)
+        let control: Listener | undefined
 
         try {
           yield* Effect.tryPromise({
             try: () => daemon.start(),
+            catch: toError,
+          })
+          control = yield* Effect.tryPromise({
+            try: () =>
+              listen(
+                paths.control,
+                async (request) => {
+                  const thread =
+                    typeof request === "object" && request !== null && "release" in request
+                      ? request.release
+                      : undefined
+                  if (typeof thread !== "string") throw new Error("Unknown request")
+                  return daemon.release(thread)
+                },
+                { request: true },
+              ),
             catch: toError,
           })
           // Verify the local shared server configuration up front without printing credentials.
@@ -179,6 +196,7 @@ const handler = Effect.fn("cli.mqtt.run")(function* () {
           }
         } finally {
           stop.abort()
+          if (control) yield* Effect.promise(() => control!.close().catch(() => {}))
           process.off("SIGINT", onSignal)
           process.off("SIGTERM", onSignal)
         }

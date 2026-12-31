@@ -14,7 +14,7 @@ afterEach(async () => {
 })
 
 /** A home of its own: the command never sees the account that runs the tests. */
-async function home(settings?: Record<string, unknown>) {
+async function home(settings?: Record<string, unknown>, extra: Record<string, string> = {}) {
   const dir = await realpath(await mkdtemp(path.join(os.tmpdir(), "opencode-mqtt-")))
   cleanups.push(() => rm(dir, { recursive: true, force: true }))
   const bin = path.join(dir, "bin")
@@ -35,6 +35,7 @@ async function home(settings?: Record<string, unknown>) {
     OPENCODE_DISABLE_AUTOUPDATE: "1",
     OPENCODE_DISABLE_MODELS_FETCH: "1",
     RELAY_HOME: dir,
+    ...extra,
   }
   const start = (...args: string[]) =>
     Bun.spawn([process.execPath, "src/index.ts", ...args], { cwd: root, env, stdout: "pipe", stderr: "pipe" })
@@ -75,9 +76,14 @@ describe("settings that cannot be used", () => {
     const systemConfig = path.join(it.dir, "system.json")
     await writeFile(userConfig, JSON.stringify(minimal(it.dir)))
     await writeFile(systemConfig, JSON.stringify({ roles: { controller: true }, coordinators: ["agent-lead"] }))
-    const loaded = await loadSettings({ userConfig, systemConfig, state: it.dir, socket: "", unit: "" }).catch(
-      () => undefined,
-    )
+    const loaded = await loadSettings({
+      userConfig,
+      systemConfig,
+      state: it.dir,
+      socket: "",
+      control: "",
+      unit: "",
+    }).catch(() => undefined)
     expect(loaded?.roles.controller ?? false).toBe(false)
   })
 })
@@ -118,6 +124,84 @@ test("stopping the service is not a failure", async () => {
   // systemd counts any exit code but 0 as a failure, unless the unit says otherwise.
   expect(code === 0 || unit({ binary: "/opencode" }).includes(`SuccessExitStatus=${code}`)).toBe(true)
 }, 60_000)
+
+describe("settings", () => {
+  test("are shown without the hub command, and with who decides", async () => {
+    const it = await home()
+    const secret = { hub: { command: ["relay", "--password=hunter2"] }, coordinators: ["agent-lead"] }
+    await writeFile(path.join(it.config, "mqtt.json"), JSON.stringify({ ...minimal(it.dir), ...secret }))
+    const result = await it.run("mqtt", "settings", "--json")
+    expect(result.code).toBe(0)
+    expect(result.stdout).not.toMatch(/hub|relay|hunter2/)
+    expect(JSON.parse(result.stdout)).toMatchObject({
+      v: 1,
+      files: {
+        user: { path: path.join(it.config, "mqtt.json"), exists: true },
+        system: { path: "/etc/opencode/mqtt.json", exists: false },
+        roles: null,
+        coordinators: "user",
+      },
+      settings: { directory: path.join(it.dir, "work"), model: "fake/m", coordinators: ["agent-lead"] },
+      error: null,
+    })
+    expect((await it.run("mqtt", "settings")).stdout).not.toMatch(/hub|relay|hunter2/)
+  }, 30_000)
+
+  test("that are wrong still tell where the files are, and never a value", async () => {
+    const it = await home({ model: "hunter2" })
+    const result = await it.run("mqtt", "settings", "--json")
+    expect(result.code).toBe(1)
+    expect(JSON.parse(result.stdout)).toMatchObject({
+      files: { user: { exists: true } },
+      settings: null,
+      error: "Invalid setting: model",
+    })
+    expect(result.stdout + result.stderr).not.toContain("hunter2")
+  }, 30_000)
+})
+
+describe("release, without a listener", () => {
+  const job = { thread: "--thread 1", direction: "in", owner: "agent-lead", peer: "x", session: "ses_1", mode: "plan" }
+  async function stopped(extra?: Record<string, string>, orders = {}) {
+    const it = await home(undefined, extra)
+    const table = path.join(it.dir, ".local", "state", "opencode", "mqtt", "jobs.json")
+    const rest = { turns: 1, maxTurns: 12, state: "idle", since: "2026-01-05T17:00:00Z", relays: [] }
+    await mkdir(path.dirname(table), { recursive: true })
+    await writeFile(
+      table,
+      JSON.stringify({ v: 1, jobs: [{ ...job, ...rest }], pending: [], orders, seen: [], outbox: [] }),
+    )
+    return { ...it, owner: async () => JSON.parse(await readFile(table, "utf8")).jobs[0].owner }
+  }
+
+  test("changes the table on disk, once a person has confirmed", async () => {
+    const it = await stopped()
+    const result = await it.run("mqtt", "release", "--yes", "--", job.thread)
+    expect(result).toMatchObject({ code: 0, stdout: expect.stringContaining("agent-lead") })
+    expect(await it.owner()).toBe("")
+    expect((await it.run("mqtt", "release", "--yes", "--", job.thread)).code).toBe(1)
+  }, 30_000)
+
+  test("without a terminal or a confirmation, changes nothing", async () => {
+    const it = await stopped()
+    const result = await it.run("mqtt", "release", "--", job.thread)
+    expect(result).toMatchObject({ code: 1, stderr: expect.stringContaining("person") })
+    expect(await it.owner()).toBe("agent-lead")
+  }, 30_000)
+
+  test("from a command that a model runs, changes nothing", async () => {
+    const it = await stopped({ OPENCODE_SESSION_ID: "ses_1" })
+    const result = await it.run("mqtt", "release", "--yes", "--", job.thread)
+    expect(result).toMatchObject({ code: 1, stderr: expect.stringContaining("Only a person") })
+    expect(await it.owner()).toBe("agent-lead")
+  }, 30_000)
+
+  test("while a turn that can write was left unfinished, changes nothing", async () => {
+    const it = await stopped({}, { o: { id: "o", kind: "order", thread: "other", mode: "auto", phase: "envoyé" } })
+    expect((await it.run("mqtt", "release", "--yes", "--", job.thread)).code).toBe(1)
+    expect(await it.owner()).toBe("agent-lead")
+  }, 30_000)
+})
 
 describe("the shared server", () => {
   /** A model that answers at once, or after five seconds when asked to be slow. */
@@ -202,5 +286,15 @@ describe("the shared server", () => {
     await it.run("service", "stop")
     await it.send("b", "second")
     expect(await it.answer("b")).toMatchObject({ data: { ok: true } })
+  }, 120_000)
+
+  test("the running listener releases a thread, and says that it can", async () => {
+    const it = await listening()
+    await it.send("a", "first")
+    expect(await it.answer("a")).toMatchObject({ data: { ok: true } })
+    const jobs = async () => JSON.parse((await it.run("mqtt", "status", "--json")).stdout)
+    expect(await jobs()).toMatchObject({ can: ["release"], jobs: [{ thread: "thread-a", owner: "agent-lead" }] })
+    expect(await it.run("mqtt", "release", "--yes", "--", "thread-a")).toMatchObject({ code: 0 })
+    expect(await jobs()).toMatchObject({ jobs: [{ thread: "thread-a", owner: "" }] })
   }, 120_000)
 })

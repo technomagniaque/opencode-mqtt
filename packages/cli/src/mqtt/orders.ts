@@ -329,7 +329,8 @@ export async function processOrder(ctx: OrderContext, order: StoredOrder): Promi
 
   if (activeOrder.phase === "reçu") {
     const existing = ctx.store.current().jobs.find((job) => job.thread === activeOrder.thread)
-    if (existing && activeOrder.owner && existing.owner !== activeOrder.owner) {
+    // A released thread has no owner: this order's certificate becomes it.
+    if (existing?.owner && activeOrder.owner && existing.owner !== activeOrder.owner) {
       await finishOrder(ctx, activeOrder, {
         ok: false,
         reason: "thread_owned_by_other",
@@ -365,7 +366,7 @@ export async function processOrder(ctx: OrderContext, order: StoredOrder): Promi
     if (activeOrder.conversation.type === "session") {
       const namedSessionID = activeOrder.conversation.sessionID
       const sessionJob = ctx.store.current().jobs.find((job) => sessionBelongsToJob(job, namedSessionID))
-      if (sessionJob && activeOrder.owner && sessionJob.owner !== activeOrder.owner) {
+      if (sessionJob?.owner && activeOrder.owner && sessionJob.owner !== activeOrder.owner) {
         await finishOrder(ctx, activeOrder, {
           ok: false,
           reason: "thread_owned_by_other",

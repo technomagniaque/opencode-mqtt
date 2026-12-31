@@ -12,6 +12,7 @@ function offlineStatus(address: string, roles: { controller: boolean; zoneMaster
     v: 1,
     version: OPENCODE_VERSION,
     address,
+    can: [],
     roles: { agent: true, ...roles },
     bus: { connected: false, since: null, outbox: 0, delayed: 0 },
     server: { reachable: false, version: null },

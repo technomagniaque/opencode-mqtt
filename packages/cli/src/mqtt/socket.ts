@@ -38,11 +38,39 @@ function probe(file: string): Promise<"alive" | "dead"> {
   })
 }
 
+const MAX_REQUEST_BYTES = 64 * 1024
+
+function readRequest(socket: net.Socket): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    let received = Buffer.alloc(0)
+    socket.setTimeout(2_000, () => reject(new Error("No request")))
+    socket.once("close", () => reject(new Error("Closed before a request")))
+    socket.on("data", (chunk) => {
+      received = Buffer.concat([received, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)])
+      const newline = received.indexOf(0x0a)
+      if (newline === -1) {
+        if (received.length > MAX_REQUEST_BYTES) reject(new Error("Request too long"))
+        return
+      }
+      socket.setTimeout(0)
+      try {
+        resolve(JSON.parse(received.subarray(0, newline).toString("utf8")))
+      } catch (error) {
+        reject(error)
+      }
+    })
+  })
+}
+
 /**
  * Opens the listener's own Unix socket, 0600: one per account and machine, so it is also the lock. A socket nobody
- * answers on is a leftover and is replaced. Each connection gets one line of JSON.
+ * answers on is a leftover and is replaced. Each connection gets one line of JSON; with `request`, it sends one first.
  */
-export async function listen(file: string, status: () => Promise<unknown>): Promise<Listener> {
+export async function listen(
+  file: string,
+  answer: (request: unknown) => Promise<unknown>,
+  options: { request?: boolean } = {},
+): Promise<Listener> {
   await mkdir(path.dirname(file), { recursive: true, mode: 0o700 })
 
   const existing = await lstat(file).catch((error: unknown) => {
@@ -60,7 +88,8 @@ export async function listen(file: string, status: () => Promise<unknown>): Prom
 
   const server = net.createServer((socket) => {
     socket.on("error", () => {})
-    void status().then(
+    const request = options.request ? readRequest(socket) : Promise.resolve(undefined)
+    void request.then(answer).then(
       (payload) => {
         if (!socket.destroyed) socket.end(`${JSON.stringify(payload)}\n`)
       },
@@ -99,8 +128,8 @@ export async function listen(file: string, status: () => Promise<unknown>): Prom
   }
 }
 
-/** Asks the running listener for its status; `undefined` when there is none. */
-export async function ask(file: string): Promise<unknown> {
+/** Asks the running listener, for its status when there is no `request`; `undefined` when nothing answers. */
+export async function ask(file: string, request?: unknown): Promise<unknown> {
   return new Promise((resolve) => {
     const client = net.createConnection(file)
     const chunks: Buffer[] = []
@@ -113,6 +142,7 @@ export async function ask(file: string): Promise<unknown> {
       resolve(value)
     }
     client.setTimeout(2_000, () => finish(undefined))
+    if (request !== undefined) client.write(`${JSON.stringify(request)}\n`)
     client.on("data", (chunk) => {
       chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
       const newline = Buffer.concat(chunks).indexOf(0x0a)

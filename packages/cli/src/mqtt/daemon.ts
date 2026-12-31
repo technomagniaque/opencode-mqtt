@@ -8,6 +8,7 @@ import { holdOrder, type OrderContext, processOrder } from "./orders"
 import { buildReplyData, createOutboxHandle, nextOutboxId, replyTarget } from "./outbox"
 import { type PeerContext, processPeerData, reportPeerFailure, wrapPeerData } from "./peers"
 import { readOnly } from "./permissions"
+import { release, type ReleaseAnswer } from "./release"
 import {
   createStoreHandle,
   type Dependencies,
@@ -42,6 +43,8 @@ export interface Daemon {
   /** Resolves once no work is left running. */
   idle(): Promise<void>
   status(): Promise<Status>
+  /** Removes the owner of a thread. Only a person's command asks for it: no message does. */
+  release(thread: string): Promise<ReleaseAnswer>
 }
 
 const MAX_CONCURRENT_THREADS = 2
@@ -554,6 +557,18 @@ export function create(input: Dependencies): Daemon {
       return new Promise<void>((resolve) => {
         idleWaiters.push(resolve)
       })
+    },
+
+    async release(thread) {
+      // Its last order may be answered while its Session is still being put back to read only.
+      if (runningThreads.has(thread)) return { ok: false, reason: "busy" }
+      let answer: ReleaseAnswer = { ok: false, reason: "unknown_thread" }
+      await store.mutate((current) => {
+        const result = release(current, thread)
+        answer = result.ok ? { ok: true, owner: result.owner } : result
+        return result.ok ? result.state : current
+      })
+      return answer
     },
 
     async status() {

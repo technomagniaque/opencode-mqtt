@@ -247,3 +247,16 @@ export function parse(input: { user: unknown; system?: unknown; hostname: string
     timezone,
   }
 }
+
+/** What an interface may show. A chosen list: the hub's command can carry a secret, and so could a later setting. */
+export function visible(settings: Settings) {
+  return {
+    directory: settings.directory,
+    directories: settings.directories,
+    write: { externalDirectories: settings.write.externalDirectories },
+    model: settings.model,
+    models: settings.models,
+    coordinators: settings.coordinators,
+    peers: settings.peers,
+  }
+}

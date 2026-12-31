@@ -95,6 +95,8 @@ const Handlers = Runtime.handlers(Commands, {
     run: () => import("./commands/handlers/mqtt/run"),
     check: () => import("./commands/handlers/mqtt/check"),
     status: () => import("./commands/handlers/mqtt/status"),
+    settings: () => import("./commands/handlers/mqtt/settings"),
+    release: () => import("./commands/handlers/mqtt/release"),
     install: () => import("./commands/handlers/mqtt/install"),
     uninstall: () => import("./commands/handlers/mqtt/uninstall"),
   },

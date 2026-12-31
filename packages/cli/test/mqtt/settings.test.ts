@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { parse } from "../../src/mqtt/settings"
+import { parse, visible } from "../../src/mqtt/settings"
 
 const minimal = { model: "test/model", directory: "/work" }
 const read = (user: unknown, system?: unknown) => parse({ user, system, hostname: "box", timezone: "Europe/Paris" })
@@ -26,6 +26,25 @@ describe("settings", () => {
       maxRelays: 2,
       timezone: "Europe/Paris",
     })
+  })
+
+  test("what an interface may show never has the hub command, nor a field nobody chose", () => {
+    const shown = visible(
+      read(
+        { ...minimal, hub: { command: ["relay", "--password=hunter2"] }, peers: ["friend"] },
+        { coordinators: ["lead"] },
+      ),
+    )
+    expect(shown).toEqual({
+      directory: "/work",
+      directories: ["/work"],
+      write: { externalDirectories: [] },
+      model: "test/model",
+      models: ["test/model"],
+      coordinators: ["lead"],
+      peers: ["friend"],
+    })
+    expect(JSON.stringify(visible({ ...read(minimal), later: "hunter2" } as never))).not.toContain("hunter2")
   })
 
   test("without a system file, coordinators come from the user's file but roles stay off", () => {

@@ -310,6 +310,22 @@ const Root = Spec.make(typeof OPENCODE_CLI_NAME === "string" ? OPENCODE_CLI_NAME
             json: Flag.Boolean("json").pipe(Flag.withDescription("Output status as JSON"), Flag.withDefault(false)),
           },
         }),
+        Spec.make("settings", {
+          description: "Show the MQTT settings in use, without the hub command",
+          params: {
+            json: Flag.Boolean("json").pipe(Flag.withDescription("Output settings as JSON"), Flag.withDefault(false)),
+          },
+        }),
+        Spec.make("release", {
+          description: "Remove the owner of a thread whose controller is gone",
+          params: {
+            thread: Argument.String("thread").pipe(Argument.withDescription("Thread to release")),
+            yes: Flag.Boolean("yes").pipe(
+              Flag.withDescription("Skip the question; for an interface where a person has already confirmed"),
+              Flag.withDefault(false),
+            ),
+          },
+        }),
         Spec.make("install", {
           description: "Install and start the systemd user unit",
           params: {

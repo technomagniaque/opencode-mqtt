@@ -24,12 +24,16 @@ export type MqttPaths = {
   systemConfig: string
   state: string
   socket: string
+  /** Requests that change something; the other socket only tells. */
+  control: string
   unit: string
 }
 
 export type FullStatus = Omit<Status, "bus" | "jobs"> & {
   version: string
   address: string
+  /** What the listener can be asked for, so that an interface never offers what an older one lacks. */
+  can: string[]
   bus: { connected: boolean; since: string | null; outbox: number; delayed: number }
   server: { reachable: boolean; version: string | null }
   jobs: Array<Status["jobs"][number] & { reason: Status["pending"][number]["reason"] | null }>
@@ -42,6 +46,7 @@ export function mqttPaths(global: Global.Interface): MqttPaths {
     systemConfig: SYSTEM_CONFIG_PATH,
     state,
     socket: path.join(state, "mqtt.sock"),
+    control: path.join(state, "control.sock"),
     unit: path.join(global.home, ".config", "systemd", "user", SERVICE_NAME),
   }
 }
@@ -142,6 +147,7 @@ export function buildFullStatus(input: {
     v: 1,
     version: OPENCODE_VERSION,
     address: input.address,
+    can: ["release"],
     roles: input.status.roles,
     bus: {
       connected: input.status.bus.connected,
