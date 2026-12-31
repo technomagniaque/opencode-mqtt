@@ -1,9 +1,10 @@
 // What this window knows about the listener. `step` takes an event and returns the commands to
 // run; each comes back as `finished` with its attempt, so an answer nobody waits for is dropped.
 //
-// status, check, file: { tag: "idle" } | { tag: "reading", attempt, last } | { tag: "known", last }
-// change: { tag: "idle" } | { tag: "asking", kind } | { tag: "running", kind, attempt }
-//         | { tag: "done", kind, result }
+// status, check, file, settings: { tag: "idle" } | { tag: "reading", attempt, last } | { tag: "known", last }
+// change: { tag: "idle" } | { tag: "asking", kind, target } | { tag: "running", kind, target, attempt }
+//         | { tag: "done", kind, target, result }
+// target: the job whose thread is released, as it was when the person was asked; else null
 
 const parse = require("./parse.js");
 
@@ -14,11 +15,14 @@ const JOBS = Object.freeze({
     status: { args: ["mqtt", "status", "--json"], timeout: 15 },
     check: { args: ["mqtt", "check"], timeout: 30 },
     file: { args: ["debug", "paths", "config"], timeout: 15 },
+    settings: { args: ["mqtt", "settings", "--json"], timeout: 15 },
     start: { args: ["mqtt", "install"], timeout: 60 },
     stop: { args: ["mqtt", "uninstall"], timeout: 60 },
+    // The thread follows. `--yes`: the person confirms in this window.
+    release: { args: ["mqtt", "release", "--yes", "--"], timeout: 15 },
 });
 
-const READ = { status: parse.status, check: parse.check, file: parse.file };
+const READ = { status: parse.status, check: parse.check, file: parse.file, settings: parse.settings };
 
 machine.create = function () {
     return {
@@ -26,13 +30,14 @@ machine.create = function () {
         status: { tag: "idle" },
         check: { tag: "idle" },
         file: { tag: "idle" },
+        settings: { tag: "idle" },
         change: { tag: "idle" },
     };
 };
 
-function exec(s, job) {
+function exec(s, job, last = []) {
     s.issued += 1;
-    return { job, attempt: s.issued, args: JOBS[job].args, timeout: JOBS[job].timeout };
+    return { job, attempt: s.issued, args: JOBS[job].args.concat(last), timeout: JOBS[job].timeout };
 }
 
 function read(s, job) {
@@ -51,7 +56,7 @@ machine.step = function (s, e) {
     }
     if (e.type === "asked") {
         if (s.change.tag !== "running") {
-            s.change = { tag: "asking", kind: e.kind };
+            s.change = { tag: "asking", kind: e.kind, target: e.target || null };
         }
         return [];
     }
@@ -65,23 +70,27 @@ machine.step = function (s, e) {
         if (s.change.tag !== "asking") {
             return [];
         }
-        const kind = s.change.kind;
-        const effect = exec(s, kind);
-        s.change = { tag: "running", kind, attempt: effect.attempt };
+        const { kind, target } = s.change;
+        const effect = exec(s, kind, target ? [target.thread] : []);
+        s.change = { tag: "running", kind, target, attempt: effect.attempt };
         return [effect];
     }
     // `finished`
-    if (e.job === "start" || e.job === "stop") {
+    if (e.job === "start" || e.job === "stop" || e.job === "release") {
         if (s.change.tag !== "running" || s.change.attempt !== e.attempt) {
             return [];
         }
-        s.change = { tag: "done", kind: s.change.kind, result: parse.change(e.out) };
+        s.change = { tag: "done", kind: s.change.kind, target: s.change.target, result: parse.change(e.out) };
         // A reading that began before the change would show the state from before it.
         s.status = { tag: "idle" };
         return read(s, "status");
     }
     if (s[e.job].tag === "reading" && s[e.job].attempt === e.attempt) {
         s[e.job] = { tag: "known", last: READ[e.job](e.out) };
+        // A command line from before `mqtt settings`: what the other commands tell is shown instead.
+        if (e.job === "settings" && ["failed", "invalid"].includes(s.settings.last.kind)) {
+            return [...(s.file.tag === "idle" ? read(s, "file") : []), ...(s.check.tag === "idle" ? read(s, "check") : [])];
+        }
     }
     return [];
 };

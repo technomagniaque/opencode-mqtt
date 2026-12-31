@@ -36,7 +36,8 @@ module.exports = plugin.defineWindow((ctx) => {
     let onScreen = true;
     let focused = true;
     let disposed = false;
-    let back = false;
+    // The section to go back to once the question is answered.
+    let back = null;
 
     function dispatch(event) {
         if (disposed) {
@@ -88,13 +89,11 @@ module.exports = plugin.defineWindow((ctx) => {
 
     function go(next) {
         section = next;
-        if (next === "check" || next === "settings") {
-            if (state.check.tag === "idle") {
-                dispatch({ type: "read", job: "check" });
-            }
+        if (next === "check" && state.check.tag === "idle") {
+            dispatch({ type: "read", job: "check" });
         }
-        if (next === "settings" && state.file.tag === "idle") {
-            dispatch({ type: "read", job: "file" });
+        if (next === "settings") {
+            dispatch({ type: "read", job: "settings" });
         }
         changed.Fire();
     }
@@ -110,17 +109,22 @@ module.exports = plugin.defineWindow((ctx) => {
         open("main");
     }
 
-    function ask(kind) {
-        back = Dialog.IsOpen("main");
-        dispatch({ type: "asked", kind });
+    function ask(kind, target) {
+        back = !Dialog.IsOpen("main") ? null : kind === "release" ? "jobs" : "status";
+        dispatch({ type: "asked", kind, target });
+        if (kind === "stop") {
+            // How many jobs are running, as of now.
+            dispatch({ type: "read", job: "status" });
+        }
         Dialog.Open("confirm");
     }
 
     function leaveConfirm() {
         dispatch({ type: "cancelled" });
         if (back) {
-            back = false;
-            show("status");
+            const next = back;
+            back = null;
+            show(next);
         }
     }
 

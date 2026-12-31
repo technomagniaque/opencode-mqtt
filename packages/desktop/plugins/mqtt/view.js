@@ -73,7 +73,7 @@ function listening(env, draw) {
 function statusSection(env) {
     const { I18n, state } = env;
     const children = [];
-    if (state.change.tag === "done" && state.change.result.kind !== "done") {
+    if (state.change.tag === "done" && state.change.kind !== "release" && state.change.result.kind !== "done") {
         children.push(changeResult(env, state.change));
     }
     return children.concat(
@@ -148,7 +148,7 @@ function list(name, count, version, height, row) {
     });
 }
 
-function jobRow(env, job, index) {
+function jobRow(env, job, index, canRelease) {
     const { I18n } = env;
     const details = [
         I18n.T("jobs.turns", { turns: job.turns, max: job.maxTurns }),
@@ -158,9 +158,8 @@ function jobRow(env, job, index) {
     if (job.since !== null) {
         details.push(I18n.T("jobs.since", { date: date(env, job.since) }));
     }
-    if (job.owner) {
-        details.push(I18n.T("jobs.owner", { owner: job.owner }));
-    }
+    details.push(job.owner ? I18n.T("jobs.owner", { owner: job.owner }) : I18n.T("jobs.noOwner"));
+    const releasable = canRelease && job.exact && job.owner !== "" && (job.state === "idle" || job.state === "held");
     return ui.row({ ...CARD, gap: 12, align: "center" }, [
         ui.col({ grow: 1, shrink: true, minW: 0, gap: 4 }, [
             ui.text(job.title || job.thread, { ...LINE, weight: "medium", color: "text-strong", maxLines: 2 }),
@@ -169,6 +168,15 @@ function jobRow(env, job, index) {
             job.reason ? ui.text(reasonText(env, job.reason), { ...LINE, color: "status-warning" }) : null,
         ]),
         ui.badge({ text: I18n.T(`jobs.state.${job.state}`), variant: TONES[job.state], standard: true }),
+        releasable
+            ? ui.button({
+                  key: `mqtt-release-${index}`,
+                  text: I18n.T("release.action"),
+                  size: "small",
+                  variant: "ghost",
+                  onPress: () => env.ask("release", { thread: job.thread, owner: job.owner }),
+              })
+            : null,
         job.session !== null
             ? ui.button({
                   key: `mqtt-session-${index}`,
@@ -184,7 +192,7 @@ function jobsSection(env) {
     return listening(env, (last) =>
         last.jobs.length === 0
             ? [hint(env.I18n.T("jobs.none"))]
-            : [list("jobs", last.jobs.length, env.version(), 92, (index) => jobRow(env, last.jobs[index], index))]
+            : [list("jobs", last.jobs.length, env.version(), 92, (index) => jobRow(env, last.jobs[index], index, last.canRelease))]
     );
 }
 
@@ -255,7 +263,53 @@ function factValue(check, name) {
     return found ? found.value : null;
 }
 
+function revealButton(env, file) {
+    return ui.row({}, [ui.button({ key: "mqtt-reveal", text: env.I18n.T("settings.reveal"), icon: "folder", onPress: () => env.reveal(file) })]);
+}
+
 function settingsSection(env) {
+    const { I18n, state } = env;
+    const last = state.settings.last;
+    if (!last) {
+        return [loading(env)];
+    }
+    if (last.kind === "failed" || last.kind === "invalid") {
+        return olderSettings(env);
+    }
+    if (last.kind !== "known") {
+        return [checkFailure(env, last)];
+    }
+    const names = (values) => values.join("\n") || I18n.T("settings.none");
+    const place = (file) => (file.exists ? file.path : I18n.T("settings.absent", { file: file.path }));
+    const parts = [];
+    if (last.error) {
+        parts.push(notice(I18n.T("settings.wrong"), last.error, "danger"));
+    } else {
+        parts.push(
+            ui.col(CARD, [
+                fact(I18n.T("settings.directory"), last.directory),
+                fact(I18n.T("settings.directories"), names(last.directories)),
+                fact(I18n.T("settings.external"), names(last.external)),
+                fact(I18n.T("settings.model"), last.model),
+                fact(I18n.T("settings.models"), names(last.models)),
+                fact(I18n.T("settings.coordinators"), names(last.coordinators)),
+                fact(I18n.T("settings.peers"), names(last.peers)),
+            ])
+        );
+    }
+    parts.push(
+        ui.col(CARD, [fact(I18n.T("settings.file"), place(last.user)), fact(I18n.T("settings.systemFile"), place(last.system))]),
+        hint(I18n.T(last.rolesBySystem ? "settings.bySystem" : "settings.byUser")),
+        hint(I18n.T("settings.restart"))
+    );
+    if (last.user.exists && last.user.path) {
+        parts.push(revealButton(env, last.user.path));
+    }
+    return parts;
+}
+
+// With a command line that has no `mqtt settings`.
+function olderSettings(env) {
     const { I18n, state } = env;
     const status = state.status.last;
     const file = state.file.last;
@@ -273,7 +327,7 @@ function settingsSection(env) {
         hint(I18n.T("settings.protected")),
     ];
     if (file) {
-        parts.push(ui.row({}, [ui.button({ key: "mqtt-reveal", text: I18n.T("settings.reveal"), icon: "folder", onPress: () => env.reveal(file) })]));
+        parts.push(revealButton(env, file));
     }
     return parts;
 }
@@ -347,6 +401,26 @@ function changeResult(env, change) {
     return notice(I18n.T(`failure.${kind}`), I18n.T(kind === "timeout" ? "confirm.unknown" : `failure.${kind}.detail`), "danger");
 }
 
+// Stopping the listener leaves the turns to the OpenCode server: they go on without it.
+function runningJobs(env) {
+    const { status } = env.state;
+    if (status.tag === "reading" && !status.last) {
+        return loading(env);
+    }
+    const last = status.last;
+    if (!last || FAILURES.includes(last.kind)) {
+        return notice(env.I18n.T("stop.jobsUnknown"), env.I18n.T("stop.jobsDetail"), "warning");
+    }
+    const count = last.kind === "running" ? last.jobs.filter((job) => job.state === "running").length : 0;
+    return count > 0 ? notice(env.I18n.T("stop.jobs", { count }), env.I18n.T("stop.jobsDetail"), "warning") : null;
+}
+
+const POINTS = Object.freeze({
+    start: ["service", "orders", "logout"],
+    stop: ["service", "orders", "kept"],
+    release: ["next", "kept"],
+});
+
 view.confirm = function (env) {
     const { I18n, state } = env;
     const change = state.change;
@@ -364,10 +438,15 @@ view.confirm = function (env) {
         ]);
     }
     const running = change.tag === "running";
-    const points = change.kind === "start" ? ["service", "orders", "logout"] : ["service", "orders", "kept"];
-    const body = points.map((point) => ui.text(I18n.T(`${change.kind}.${point}`), LINE));
+    const body = POINTS[change.kind].map((point) => ui.text(I18n.T(`${change.kind}.${point}`), LINE));
     if (change.kind === "start") {
         body.push(fact(I18n.T("start.program"), env.program()));
+    }
+    if (change.kind === "stop") {
+        body.unshift(runningJobs(env));
+    }
+    if (change.kind === "release") {
+        body.unshift(fact(I18n.T("release.thread"), change.target.thread), fact(I18n.T("release.owner"), change.target.owner));
     }
     return ui.col({ w: "full", gap: 16, pb: 16 }, [
         title,

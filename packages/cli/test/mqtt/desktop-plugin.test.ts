@@ -293,9 +293,9 @@ describe("starting and stopping", () => {
 })
 
 describe("settings and roles", () => {
-  const answer = (args: string[]) => (args[0] === "debug" ? output("/home/user/.config/opencode\n") : args[1] === "check" ? output("coordinators: 1\npeers: 2\n") : json())
+  const answer = (args: string[]) => (args[0] === "debug" ? output("/home/user/.config/opencode\n") : args[1] === "settings" ? output("USAGE\n", 1) : args[1] === "check" ? output("coordinators: 1\npeers: 2\n") : json())
 
-  test("the settings are shown and their folder can be opened", async () => {
+  test("with a command line that has no `mqtt settings`, the file is shown and can be opened", async () => {
     const app = await open("settings", answer)
     expect(shown(app)).toContain("/home/user/.config/opencode/mqtt.json")
     app.press("mqtt-reveal")
@@ -317,10 +317,161 @@ describe("settings and roles", () => {
       '["debug", "paths", "config"]',
       '["mqtt", "check"]',
       '["mqtt", "install"]',
+      '["mqtt", "release", "--yes", "--"]',
+      '["mqtt", "settings", "--json"]',
       '["mqtt", "status", "--json"]',
       '["mqtt", "uninstall"]',
     ])
     expect(source).not.toMatch(/--force|OpenExternal|WriteFile|Secrets|Terminal/)
+  })
+})
+
+describe("the settings in use", () => {
+  const inUse = {
+    v: 1,
+    files: {
+      user: { path: "/home/user/.config/opencode/mqtt.json", exists: true },
+      system: { path: "/etc/opencode/mqtt.json", exists: true },
+      roles: "system",
+      coordinators: "system",
+    },
+    settings: {
+      directory: "/work/main",
+      directories: ["/work/main", "/work/other"],
+      write: { externalDirectories: ["/work/shared"] },
+      model: "test/model",
+      models: ["test/model", "test/second"],
+      coordinators: ["agent-lead"],
+      peers: ["agent-friend"],
+    },
+    error: null,
+  }
+  const answer = (value: unknown, code = 0) => (args: string[]) =>
+    args[1] === "settings" ? output(JSON.stringify(value), code) : args[1] === "check" ? output("coordinators: 7\n") : json()
+
+  test("show folders, models, controllers, peers and which file decides", async () => {
+    const app = await open("settings", answer(inUse))
+    for (const text of ["/work/other", "/work/shared", "test/second", "agent-lead", "agent-friend", "/etc/opencode/mqtt.json"]) {
+      expect(shown(app)).toContain(text)
+    }
+    app.press("mqtt-reveal")
+    expect(app.revealed).toEqual(["/home/user/.config/opencode/mqtt.json"])
+    expect(app.runs.filter((run) => run.args[0] === "debug")).toEqual([])
+  })
+
+  test("are read again each time they are opened", async () => {
+    const app = await open("settings", answer(inUse))
+    app.closeDialog()
+    app.command("settings")
+    await app.settle()
+    expect(app.runs.filter((run) => run.args[1] === "settings")).toHaveLength(2)
+  })
+
+  test("that are wrong show the field at fault and the file", async () => {
+    const wrong = { ...inUse, settings: null, error: "Invalid setting: model" }
+    const app = await open("settings", answer(wrong, 1))
+    expect(shown(app)).toContain("Invalid setting: model")
+    expect(shown(app)).toContain("/home/user/.config/opencode/mqtt.json")
+  })
+
+  test("a field nobody expected is never shown", async () => {
+    const extra = { ...inUse, settings: { ...inUse.settings, hub: { command: ["hunter2"] } } }
+    expect(shown(await open("settings", answer(extra)))).not.toContain("hunter2")
+  })
+
+  test("without a system file, says that the roles are off", async () => {
+    const files = { ...inUse.files, system: { ...inUse.files.system, exists: false }, roles: null, coordinators: "user" }
+    expect(shown(await open("settings", answer({ ...inUse, files })))).toContain("roles stay off")
+  })
+})
+
+describe("releasing a thread", () => {
+  const owned = (extra?: Record<string, unknown>) => json({ can: ["release"], jobs: [job({ thread: "t-1", owner: "agent-lead", state: "idle", ...extra })] })
+  const releases = (app: ReturnType<typeof start>) => app.runs.filter((run) => run.args[1] === "release").map((run) => run.args)
+  const button = (app: ReturnType<typeof start>) => nodes(app.render()).find((node) => node.props.key === "mqtt-release-0")
+
+  test("a person confirms, then it runs once and the state is read again", async () => {
+    const app = await open("jobs", () => owned())
+    button(app)!.props.onPress({})
+    await app.settle()
+    expect(app.dialog?.id).toBe("confirm")
+    expect(shown(app)).toContain("t-1")
+    expect(shown(app)).toContain("agent-lead")
+    expect(releases(app)).toEqual([])
+    const confirm = nodes(app.render()).find((node) => node.props.key === "mqtt-confirm")!
+    confirm.props.onPress({})
+    confirm.props.onPress({})
+    await app.settle()
+    expect(releases(app)).toEqual([["mqtt", "release", "--yes", "--", "t-1"]])
+    expect(app.runs.at(-1)!.args).toEqual(["mqtt", "status", "--json"])
+  })
+
+  test("cancelling runs nothing", async () => {
+    const app = await open("jobs", () => owned())
+    button(app)!.props.onPress({})
+    app.press("mqtt-cancel")
+    await app.settle()
+    expect(releases(app)).toEqual([])
+  })
+
+  test("the thread confirmed is the one that was shown, even if the list changes", async () => {
+    let thread = "t-1"
+    const app = await open("jobs", () => owned({ thread }))
+    button(app)!.props.onPress({})
+    thread = "t-2"
+    app.tick()
+    await app.settle()
+    app.press("mqtt-confirm")
+    await app.settle()
+    expect(releases(app)).toEqual([["mqtt", "release", "--yes", "--", "t-1"]])
+  })
+
+  test("a refusal is shown", async () => {
+    const app = await open("jobs", (args) => (args[1] === "release" ? output("", 1, "A job that can write is running.\n") : owned()))
+    button(app)!.props.onPress({})
+    app.press("mqtt-confirm")
+    await app.settle()
+    expect(shown(app)).toContain("A job that can write is running.")
+  })
+
+  test.each([
+    ["the listener is older and cannot do it", () => json({ jobs: [job({ owner: "agent-lead", state: "idle" })] })],
+    ["the job is running", () => owned({ state: "running" })],
+    ["the job is waiting", () => owned({ state: "waiting" })],
+    ["nobody owns the thread", () => owned({ owner: "" })],
+    // What a person confirms must be exactly what is released.
+    ["its name cannot be shown as it is", () => owned({ thread: "t\u202e-1" })],
+    ["its name is cut", () => owned({ thread: "t".repeat(500) })],
+  ])("is not offered when %s", async (_, answer) => {
+    expect(button(await open("jobs", answer))).toBeUndefined()
+  })
+
+  test("a thread without an owner says so", async () => {
+    expect(shown(await open("jobs", () => owned({ owner: "" })))).toContain("no controller")
+  })
+})
+
+describe("stopping while jobs are running", () => {
+  const running = (count: number) => () => json({ jobs: [...Array.from({ length: count }, () => job({ state: "running" })), job({ state: "idle" })] })
+
+  test.each([
+    [1, "1 job is running"],
+    [2, "2 jobs are running"],
+  ])("the confirmation counts them: %i", async (count, says) => {
+    expect(shown(await open("stop", running(count)))).toContain(says)
+  })
+
+  test("nothing is said when none is running", async () => {
+    const app = await open("stop", running(0))
+    expect(shown(app)).not.toMatch(/running/)
+  })
+
+  test("a state that cannot be read is not taken for none", async () => {
+    expect(shown(await open("stop", () => output("{")))).toContain("could not be counted")
+  })
+
+  test("starting does not count anything", async () => {
+    expect(shown(await open("start", running(2)))).not.toContain("jobs are running")
   })
 })
 

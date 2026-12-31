@@ -42,8 +42,11 @@ function session(value) {
 }
 
 function job(value) {
+    const thread = text(value.thread);
     return {
-        thread: text(value.thread),
+        thread,
+        // Only a name shown exactly as it is can be released: the person confirms what they read.
+        exact: thread !== "" && thread === value.thread,
         title: text(value.title),
         owner: text(value.owner),
         session: session(value.session),
@@ -86,6 +89,7 @@ parse.status = function (out) {
         address: text(data.address),
         controller: roles.controller === true,
         zoneMaster: roles.zoneMaster === true,
+        canRelease: Array.isArray(data.can) && data.can.includes("release"),
         connected: bus.connected === true,
         since: moment(bus.since),
         outbox: count(bus.outbox),
@@ -97,6 +101,56 @@ parse.status = function (out) {
             thread: text(item.thread),
             reason: text(item.reason),
         })),
+    };
+};
+
+function texts(value) {
+    return Array.isArray(value) ? value.map(text).filter(Boolean).slice(0, 200) : [];
+}
+
+function file(value) {
+    const { path, exists } = record(value);
+    return { path: typeof path === "string" && text(path) === path ? path : "", exists: exists === true };
+}
+
+// `opencode mqtt settings --json`. It exits with 1, and still tells where the files are, when they are wrong.
+parse.settings = function (out) {
+    if (out.error) {
+        return { kind: "missing" };
+    }
+    if (out.timedOut) {
+        return { kind: "timeout" };
+    }
+    let data;
+    try {
+        data = JSON.parse(out.stdout);
+    } catch {
+        return { kind: out.ok ? "invalid" : "failed" };
+    }
+    if (data === null || typeof data !== "object" || typeof data.v !== "number") {
+        return { kind: "invalid" };
+    }
+    if (data.v !== 1) {
+        return { kind: "newer" };
+    }
+    const files = record(data.files);
+    const settings = record(data.settings);
+    if (!file(files.user).path) {
+        return { kind: "invalid" };
+    }
+    return {
+        kind: "known",
+        user: file(files.user),
+        system: file(files.system),
+        rolesBySystem: files.roles === "system",
+        error: text(data.error),
+        directory: text(settings.directory),
+        directories: texts(settings.directories),
+        external: texts(record(settings.write).externalDirectories),
+        model: text(settings.model),
+        models: texts(settings.models),
+        coordinators: texts(settings.coordinators),
+        peers: texts(settings.peers),
     };
 };
 
@@ -134,7 +188,7 @@ parse.check = function (out) {
     return { kind: "done", ok: out.ok && errors.length === 0, facts, warnings, errors };
 };
 
-// `opencode mqtt install` and `uninstall`.
+// `opencode mqtt install`, `uninstall` and `release`.
 parse.change = function (out) {
     if (out.error) {
         return { kind: "missing", lines: [] };
