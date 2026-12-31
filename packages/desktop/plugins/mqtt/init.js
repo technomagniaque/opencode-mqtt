@@ -213,7 +213,7 @@ module.exports = plugin.defineWindow((ctx) => {
     for (const id of [...SECTIONS, "start", "stop"]) {
         ctx.AddCommand({
             id,
-            title: `${I18n.T("mqtt.title")}: ${I18n.T(id === "start" || id === "stop" ? `${id}.action` : `${id}.title`)}`,
+            title: I18n.T("command.title", { name: I18n.T(id === "start" || id === "stop" ? `${id}.action` : `${id}.title`) }),
             keywords: "mqtt bus listener",
             group: I18n.T("mqtt.title"),
             run: () => pick(id),
@@ -266,7 +266,6 @@ module.exports = plugin.defineWindow((ctx) => {
             title,
             description,
             icon,
-            entries: [{ id: `${id}-page`, title, description, keywords: "mqtt bus listener zone" }],
             render: (v) => {
                 watch(0);
                 return draw(v, "page");

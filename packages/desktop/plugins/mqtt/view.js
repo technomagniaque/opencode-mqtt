@@ -209,6 +209,18 @@ function checkFailure(env, last) {
     return notice(env.I18n.T(`failure.${last.kind}`), env.I18n.T(`failure.${last.kind}.detail`), "danger");
 }
 
+// The two values the check writes for programs: "stopped" and "agent=true controller=false …".
+function checkValue(env, item) {
+    if (item.name === "listener" && (item.value === "running" || item.value === "stopped")) {
+        return env.I18n.T(`status.${item.value}`);
+    }
+    if (item.name === "roles" && item.value.includes("=")) {
+        const on = (role) => item.value.split(" ").includes(`${role}=true`);
+        return roles(env, { controller: on("controller"), zoneMaster: on("zoneMaster") });
+    }
+    return item.value;
+}
+
 function checkSection(env) {
     const { I18n, state } = env;
     const last = state.check.last;
@@ -230,7 +242,7 @@ function checkSection(env) {
         } else if (last.errors.length === 0) {
             parts.push(checkFailure(env, { kind: "failed" }));
         }
-        parts.push(ui.col(CARD, last.facts.map((item) => fact(I18n.T(`check.fact.${item.name.replace(" ", "-")}`), item.value))));
+        parts.push(ui.col(CARD, last.facts.map((item) => fact(I18n.T(`check.fact.${item.name.replace(" ", "-")}`), checkValue(env, item)))));
     }
     parts.push(
         ui.row({}, [ui.button({ key: "mqtt-check-again", text: I18n.T("check.again"), disabled: reading, onPress: () => env.again() })])
@@ -371,7 +383,7 @@ view.confirm = function (env) {
             }),
             ui.button({
                 key: "mqtt-confirm",
-                text: I18n.T(`${change.kind}.action`),
+                text: I18n.T(`${change.kind}.now`),
                 variant: change.kind === "stop" ? "danger" : "contrast",
                 loading: running,
                 onPress: () => env.confirm(),
