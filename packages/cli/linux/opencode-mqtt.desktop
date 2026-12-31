@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=OpenCode
+GenericName=AI coding agent
+GenericName[fr]=Agent de programmation IA
+Comment=Write and edit code with an AI agent in the terminal
+Comment[fr]=Écrire et modifier du code avec un agent IA dans le terminal
+Exec=opencode
+Icon=opencode-mqtt
+Terminal=true
+StartupNotify=false
+Categories=Development;
+Keywords=opencode;mqtt;agent;ai;ia;code;
