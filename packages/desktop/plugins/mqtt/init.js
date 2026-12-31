@@ -256,6 +256,8 @@ module.exports = plugin.defineWindow((ctx) => {
             title,
             description,
             icon,
+            // After the app's own panels.
+            order: 50,
             render: (v) => {
                 watch(0);
                 return draw(v, "panel");
