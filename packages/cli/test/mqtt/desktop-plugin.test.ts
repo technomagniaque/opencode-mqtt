@@ -221,6 +221,8 @@ describe("check", () => {
     expect(app.runs.filter((run) => run.args[1] === "check")).toHaveLength(1)
     expect(shown(app)).toContain("Shared background server is not running")
     expect(shown(app)).toContain("Invalid setting: model")
+    expect(shown(app)).toContain("Not listening")
+    expect(shown(app)).not.toContain("agent=true")
   })
 
   test("a check without errors says so", async () => {
@@ -353,6 +355,17 @@ describe("menus and languages", () => {
     await app.settle()
     expect(app.dialog?.id).toBe("main")
     expect(shown(app)).toContain("No job")
+  })
+
+  test("the button that acts at once has no ellipsis", async () => {
+    const app = await open("start")
+    const button = nodes(app.render()).find((node) => node.props.key === "mqtt-confirm")
+    expect(button?.props.text).toBe("Start listening")
+  })
+
+  test("the zone help says that the system file also decides the controllers", async () => {
+    const app = await open("zone")
+    expect(shown(app)).toContain("must also list the allowed controllers")
   })
 
   test("the app menu opens its view in the window that has the focus only", async () => {
