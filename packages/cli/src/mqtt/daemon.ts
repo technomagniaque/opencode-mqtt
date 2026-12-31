@@ -15,6 +15,7 @@ import {
   errorText,
   isPermanentError,
   isRecord,
+  isTransportError,
   isValidStore,
   type Job,
   normalizeStore,
@@ -178,7 +179,13 @@ export function create(input: Dependencies): Daemon {
         })
         cleared.push(item.sessionID)
       } catch (error) {
-        if (isSessionNotFound(error)) cleared.push(item.sessionID)
+        if (isSessionNotFound(error)) {
+          cleared.push(item.sessionID)
+        } else if (isTransportError(error)) {
+          // The server died: only a new client can start it again, so do not keep this one for the next pass.
+          resetClient()
+          break
+        }
       }
     }
     if (cleared.length === 0) return
@@ -248,7 +255,8 @@ export function create(input: Dependencies): Daemon {
     if (isPermanentError(error) || exhausted) {
       const job = store.current().jobs.find((entry) => entry.thread === order.thread)
       const staleWriteSession =
-        order.phase === "envoyé" && order.mode === "auto" && order.sessionID
+        // Write access is given while opening, before the prompt is sent.
+        order.phase !== "reçu" && order.mode === "auto" && order.sessionID
           ? {
               sessionID: order.sessionID,
               folders: sanitizeArchiveFolders(job, order.archive ? path.posix.dirname(order.archive) : undefined),

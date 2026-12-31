@@ -21,6 +21,9 @@ export function wrapPeerData(text: string): string {
   return `<data-${nonce}>\n${text}\n</data-${nonce}>\n`
 }
 
+/** Peer messages kept in the state table while their note cannot be written. */
+export const MAX_HELD_PEERS = 50
+
 export type PeerContext = {
   settings: Settings
   state: string
@@ -51,6 +54,8 @@ export async function reportPeerFailure(
   }
   await ctx.store.mutate((current) => {
     const outbox = [...current.outbox]
+    const others = (current.heldPeers ?? []).filter((entry) => entry.id !== order.id)
+    const kept = !noteWritten && order.rawText !== undefined && others.length < MAX_HELD_PEERS
     if (ctx.settings.coordinatorAddress) {
       outbox.push({
         outboxId: nextOutboxId(ctx.now()),
@@ -59,7 +64,7 @@ export async function reportPeerFailure(
         text: noteWritten
           ? `Peer message ${order.id} could not be delivered (${reason}); stored at ${targetNote}.`
           : order.rawText !== undefined
-            ? `Peer message ${order.id} could not be delivered (${reason}); note file write failed, payload kept in state store.`
+            ? `Peer message ${order.id} could not be delivered (${reason}); note file write failed, ${kept ? "payload kept in state store" : `payload not kept (${MAX_HELD_PEERS} already waiting)`}.`
             : `Peer message ${order.id} could not be delivered (${reason}).`,
         data: {
           kind: "peer_held",
@@ -73,9 +78,9 @@ export async function reportPeerFailure(
     const orders = { ...current.orders }
     delete orders[order.id]
     const heldPeers =
-      !noteWritten && order.rawText !== undefined
+      kept && order.rawText !== undefined
         ? [
-            ...(current.heldPeers ?? []).filter((entry) => entry.id !== order.id),
+            ...others,
             { id: order.id, thread: order.thread, from: order.from, noteFile: targetNote, text: order.rawText, reason },
           ]
         : current.heldPeers
