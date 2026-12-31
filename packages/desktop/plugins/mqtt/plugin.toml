@@ -1,0 +1,9 @@
+#:schema ../plugin.schema.json
+id = "mqtt"
+name = "MQTT"
+version = "0.1.0"
+contract = "1.22"
+description = "MQTT and Zone administration menus: the bus listener's state, jobs, waiting orders, check, start and stop, through the opencode mqtt commands"
+entry = "init.js"
+app = "app.js"
+capabilities = ["process"]
