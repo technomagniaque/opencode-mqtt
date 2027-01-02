@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test"
 import net from "node:net"
 import path from "node:path"
-import type { Settings } from "../../src/mqtt/settings"
+import { parse as parseSettings, type Settings } from "../../src/mqtt/settings"
+import { isValidStore } from "../../src/mqtt/state"
 import { evaluate } from "../../src/mqtt/message"
 import { requireLoopback } from "../../src/mqtt/server"
 import { listen } from "../../src/mqtt/socket"
@@ -345,5 +346,100 @@ describe("hardening: stop or session loss during a running job", () => {
     expect(world.answers("vanish")).toMatchObject([
       { data: { ok: false, reason: "session_missing", mis_en_attente: true } },
     ])
+  })
+})
+
+describe("hardening: truncated or corrupted state file", () => {
+  test.each([
+    ["null order entry", { v: 1, jobs: [], pending: [], orders: { o1: null }, seen: [], outbox: [] }],
+    ["null job entry", { v: 1, jobs: [null], pending: [], orders: {}, seen: [], outbox: [] }],
+    ["null outbox entry", { v: 1, jobs: [], pending: [], orders: {}, seen: [], outbox: [null] }],
+    ["non-string seen entry", { v: 1, jobs: [], pending: [], orders: {}, seen: [123], outbox: [] }],
+    ["malformed pending entry", { v: 1, jobs: [], pending: [{ id: 42 }], orders: {}, seen: [], outbox: [] }],
+    [
+      "malformed staleWriteSessions entry",
+      { v: 1, jobs: [], pending: [], orders: {}, seen: [], outbox: [], staleWriteSessions: [{ sessionID: 1 }] },
+    ],
+  ])("damaged state table (%s) is set aside cleanly without throwing TypeError", async (_, corrupt) => {
+    const { world } = await started()
+    const raw = JSON.stringify(corrupt)
+    world.disk.set(TABLE, raw)
+    expect(isValidStore(corrupt)).toBe(false)
+
+    const next = world.boot()
+    await world.settle(next.start())
+    await world.deliver(next, order("fresh"))
+    expect(world.runs("fresh")).toHaveLength(1)
+    expect(world.alerts()).toHaveLength(1)
+    expect([...world.disk].filter(([file, text]) => file !== TABLE && text === raw)).toHaveLength(1)
+  })
+
+  test("two truncated state files at the same timestamp keep distinct backups", async () => {
+    const { world } = await started()
+    world.disk.set(TABLE, "")
+    const first = world.boot()
+    await world.settle(first.start())
+
+    world.disk.set(TABLE, '{"v":1,"jobs":[')
+    const second = world.boot()
+    await world.settle(second.start())
+
+    const backups = [...world.disk.entries()].filter(([file]) => file.startsWith(`${STATE}/jobs.corrupt-`))
+    expect(backups).toHaveLength(2)
+    expect(backups.map(([, text]) => text).sort()).toEqual(["", '{"v":1,"jobs":['])
+  })
+})
+
+describe("hardening: paths outside allowed directories", () => {
+  test("continuing an existing thread whose session directory is no longer allowed is refused, even in auto mode", async () => {
+    const cfg = settings({ directory: "/work-a", directories: ["/work-a", "/work-b"] })
+    const world = new World(cfg)
+    const daemon = world.boot()
+    await world.settle(daemon.start())
+
+    // Turn 1 opens a session in /work-b/sub (inside allowed root /work-b).
+    await world.deliver(daemon, order("a", { data: { cwd: "/work-b/sub" } }))
+    expect(world.runs("a")).toHaveLength(1)
+
+    // /work-b/sub is later retargeted outside allowed roots via symlink.
+    world.links.set("/work-b/sub", "/etc")
+    await world.deliver(daemon, order("b", { data: { mode: "auto" } }))
+    expect(world.runs("b")).toHaveLength(0)
+    expect(world.answers("b")).toMatchObject([{ data: { ok: false, reason: "invalid_order" } }])
+
+    // Peer messages on the same thread must not wake the forbidden-directory session either.
+    await world.deliver(daemon, peer("p-out"))
+    expect(world.prompts).toHaveLength(1)
+    expect(world.sent.some((item) => item.data?.kind === "peer_held" && item.data?.message_id === "p-out")).toBe(true)
+  })
+
+  test("continuing a thread opened in a secondary directory keeps that session directory", async () => {
+    const cfg = settings({ directory: "/work-a", directories: ["/work-a", "/work-b"] })
+    const world = new World(cfg)
+    const daemon = world.boot()
+    await world.settle(daemon.start())
+
+    await world.deliver(daemon, order("a", { data: { cwd: "/work-b" } }))
+    let observedOrderDir: string | undefined
+    world.turn = async () => {
+      const saved = JSON.parse(world.disk.get(TABLE)!) as { orders: Record<string, { directory?: string }> }
+      observedOrderDir = saved.orders["b"]?.directory
+      return "ok"
+    }
+    await world.deliver(daemon, order("b"))
+    expect(observedOrderDir).toBe("/work-b")
+  })
+
+  test.each([
+    ["directory", { model: "test/model", directory: "/work/../etc" }],
+    ["directories", { model: "test/model", directory: "/work", directories: ["/work", "/work/../etc"] }],
+    [
+      "write.externalDirectories",
+      { model: "test/model", directory: "/work", write: { externalDirectories: ["/tmp/../etc"] } },
+    ],
+  ])("settings.parse rejects .. traversal in %s", (field, user) => {
+    expect(() => parseSettings({ user, hostname: "box", timezone: "UTC" })).toThrow(
+      new RegExp(field.replace(".", "\\.")),
+    )
   })
 })

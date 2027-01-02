@@ -4,7 +4,14 @@ import type { OpenCodeClient } from "@opencode/client/promise"
 import { nextOutboxId, type OutboxHandle } from "./outbox"
 import { readOnly } from "./permissions"
 import type { Settings } from "./settings"
-import { isTransportError, sanitizeArchiveFolders, type StoreHandle, type StoredOrder, waitWhileBusy } from "./state"
+import {
+  isTransportError,
+  resolveOrderDirectory,
+  sanitizeArchiveFolders,
+  type StoreHandle,
+  type StoredOrder,
+  waitWhileBusy,
+} from "./state"
 import type { Files } from "./store"
 import { checkPromptPresence, isSessionNotFound, startTurnWatcher, waitForTurn } from "./turn"
 
@@ -134,7 +141,14 @@ export async function processPeerData(ctx: PeerContext, order: StoredOrder): Pro
 
   try {
     const sessionInfo = await activeClient.session.get({ sessionID })
-    if (sessionInfo.location?.directory) sessionDirectory = sessionInfo.location.directory
+    if (sessionInfo.location?.directory) {
+      const resolved = await resolveOrderDirectory(ctx.files, ctx.settings, sessionInfo.location.directory)
+      if (!resolved) {
+        await reportPeerFailure(ctx, currentOrder, "invalid_directory", noteFile)
+        return
+      }
+      sessionDirectory = resolved
+    }
   } catch (error) {
     if (isSessionNotFound(error)) {
       await reportPeerFailure(ctx, currentOrder, "session_missing", noteFile)

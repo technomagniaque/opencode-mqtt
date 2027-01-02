@@ -509,7 +509,11 @@ export function create(input: Dependencies): Daemon {
         throw new Error(`State table version ${parsed.v} is newer than supported version 1`)
       }
       if (corrupt || !isValidStore(parsed)) {
-        const backup = path.posix.join(input.state, `jobs.corrupt-${input.now()}.json`)
+        const base = `jobs.corrupt-${input.now()}`
+        let backup = path.posix.join(input.state, `${base}.json`)
+        for (let suffix = 1; (await input.files.read(backup)) !== undefined; suffix++) {
+          backup = path.posix.join(input.state, `${base}-${suffix}.json`)
+        }
         await input.files.move(tablePath, backup)
         const next = emptyStore()
         if (input.settings.alerts) {

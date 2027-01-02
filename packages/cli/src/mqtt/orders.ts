@@ -442,14 +442,33 @@ export async function processOrder(ctx: OrderContext, order: StoredOrder): Promi
     }
 
     if (!isNew) {
-      try {
-        await activeClient.session.get({ sessionID })
-      } catch (error) {
-        if (isSessionNotFound(error)) {
-          await holdOrder(ctx, activeOrder, "session_missing", { session: sessionID })
+      if (activeOrder.conversation.type !== "session") {
+        let sessionInfo
+        try {
+          sessionInfo = await activeClient.session.get({ sessionID })
+        } catch (error) {
+          if (isSessionNotFound(error)) {
+            await holdOrder(ctx, activeOrder, "session_missing", { session: sessionID })
+            return
+          }
+          throw error
+        }
+        const sessionDir = sessionInfo.location?.directory
+          ? await resolveOrderDirectory(ctx.files, ctx.settings, sessionInfo.location.directory)
+          : undefined
+        if (!sessionDir) {
+          await finishOrder(ctx, activeOrder, {
+            ok: false,
+            reason: "invalid_order",
+            text: "Invalid order: existing session directory is outside allowed directories.",
+            sessionID: null,
+            continued: false,
+            tours: existing?.turns ?? 0,
+            preserveJobState: true,
+          })
           return
         }
-        throw error
+        resolvedDirectory = sessionDir
       }
       const idle = await waitWhileBusy({
         client: activeClient,

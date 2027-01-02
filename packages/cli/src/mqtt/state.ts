@@ -155,14 +155,101 @@ export function emptyStore(): StoreState {
   }
 }
 
+const ORDER_PHASES = new Set<string>(["reçu", "ouverture", "envoyé", "fini", "répondu"])
+const JOB_STATES = new Set<string>(["idle", "running", "waiting", "held"])
+
+function isValidJob(value: unknown): value is Job {
+  if (!isRecord(value)) return false
+  return (
+    typeof value.thread === "string" &&
+    typeof value.owner === "string" &&
+    typeof value.peer === "string" &&
+    typeof value.session === "string" &&
+    (value.mode === "plan" || value.mode === "auto") &&
+    typeof value.turns === "number" &&
+    Number.isFinite(value.turns) &&
+    typeof value.maxTurns === "number" &&
+    Number.isFinite(value.maxTurns) &&
+    typeof value.state === "string" &&
+    JOB_STATES.has(value.state) &&
+    typeof value.since === "string" &&
+    Array.isArray(value.relays) &&
+    value.relays.every(
+      (r) =>
+        isRecord(r) &&
+        typeof r.from === "string" &&
+        typeof r.to === "string" &&
+        typeof r.at === "string" &&
+        typeof r.archive === "string",
+    )
+  )
+}
+
+function isValidPending(value: unknown): value is Pending {
+  return (
+    isRecord(value) &&
+    typeof value.id === "string" &&
+    typeof value.thread === "string" &&
+    typeof value.reason === "string"
+  )
+}
+
+function isValidStoredOrder(value: unknown): value is StoredOrder {
+  return (
+    isRecord(value) &&
+    typeof value.id === "string" &&
+    typeof value.thread === "string" &&
+    (value.kind === "order" || value.kind === "data") &&
+    (value.mode === "plan" || value.mode === "auto") &&
+    typeof value.phase === "string" &&
+    ORDER_PHASES.has(value.phase)
+  )
+}
+
+function isValidOutboxItem(value: unknown): value is OutgoingMessage {
+  return isRecord(value) && typeof value.to === "string" && typeof value.text === "string"
+}
+
+function isValidStaleWriteSession(value: unknown): value is StaleWriteSession {
+  return (
+    isRecord(value) &&
+    typeof value.sessionID === "string" &&
+    Array.isArray(value.folders) &&
+    value.folders.every((f) => typeof f === "string")
+  )
+}
+
+function isValidHeldPeer(value: unknown): value is HeldPeer {
+  return (
+    isRecord(value) &&
+    typeof value.id === "string" &&
+    typeof value.thread === "string" &&
+    typeof value.from === "string" &&
+    typeof value.noteFile === "string" &&
+    typeof value.text === "string" &&
+    typeof value.reason === "string"
+  )
+}
+
 export function isValidStore(value: unknown): value is StoreState {
   if (!isRecord(value)) return false
   if (value.v !== 1) return false
-  if (!Array.isArray(value.jobs) || !Array.isArray(value.pending) || !Array.isArray(value.seen)) return false
-  if (!isRecord(value.orders)) return false
-  if (value.outbox !== undefined && !Array.isArray(value.outbox)) return false
-  if (value.staleWriteSessions !== undefined && !Array.isArray(value.staleWriteSessions)) return false
-  if (value.heldPeers !== undefined && !Array.isArray(value.heldPeers)) return false
+  if (!Array.isArray(value.jobs) || !value.jobs.every(isValidJob)) return false
+  if (!Array.isArray(value.pending) || !value.pending.every(isValidPending)) return false
+  if (!Array.isArray(value.seen) || !value.seen.every((item) => typeof item === "string")) return false
+  if (!isRecord(value.orders) || !Object.values(value.orders).every(isValidStoredOrder)) return false
+  if (value.outbox !== undefined && (!Array.isArray(value.outbox) || !value.outbox.every(isValidOutboxItem))) {
+    return false
+  }
+  if (
+    value.staleWriteSessions !== undefined &&
+    (!Array.isArray(value.staleWriteSessions) || !value.staleWriteSessions.every(isValidStaleWriteSession))
+  ) {
+    return false
+  }
+  if (value.heldPeers !== undefined && (!Array.isArray(value.heldPeers) || !value.heldPeers.every(isValidHeldPeer))) {
+    return false
+  }
   return true
 }
 
@@ -274,7 +361,12 @@ export function createStoreHandle(files: Files, tablePath: string): StoreHandle 
       dirty = false
       return
     }
-    const parsed: unknown = JSON.parse(raw)
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(raw)
+    } catch {
+      throw new Error("State table is damaged")
+    }
     if (isRecord(parsed) && typeof parsed.v === "number" && parsed.v > 1) {
       throw new Error(`State table version ${parsed.v} is newer than supported version 1`)
     }

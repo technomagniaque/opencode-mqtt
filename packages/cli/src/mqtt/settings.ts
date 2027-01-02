@@ -119,6 +119,10 @@ function isBusName(value: string): boolean {
   return !/[/@\s]/.test(value)
 }
 
+function isSafeDirectoryPath(value: string): boolean {
+  return path.isAbsolute(value) && !value.split(/[\\/]/).includes("..")
+}
+
 function isValidTimezone(value: string): boolean {
   try {
     new Intl.DateTimeFormat(undefined, { timeZone: value })
@@ -190,12 +194,12 @@ export function parse(input: { user: unknown; system?: unknown; hostname: string
   }
 
   const directory = readString(input.user, "directory")
-  if (directory === undefined || !path.isAbsolute(directory)) throw new Error("Invalid setting: directory")
+  if (directory === undefined || !isSafeDirectoryPath(directory)) throw new Error("Invalid setting: directory")
 
   const directories = readStringArray(input.user, "directories") ?? [directory]
   if (
     directories.length === 0 ||
-    directories.some((item) => !path.isAbsolute(item)) ||
+    directories.some((item) => !isSafeDirectoryPath(item)) ||
     !directories.includes(directory)
   ) {
     throw new Error("Invalid setting: directories")
@@ -206,7 +210,7 @@ export function parse(input: { user: unknown; system?: unknown; hostname: string
     if (!isRecord(input.user.write)) throw new Error("Invalid setting: write")
     rejectUnknownKeys(input.user.write, WRITE_KEYS, "write.")
     externalDirectories = readStringArray(input.user.write, "externalDirectories", "write.") ?? []
-    if (externalDirectories.some((item) => !path.isAbsolute(item))) {
+    if (externalDirectories.some((item) => !isSafeDirectoryPath(item))) {
       throw new Error("Invalid setting: write.externalDirectories")
     }
   }
