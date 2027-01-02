@@ -3,7 +3,7 @@ import type { OpenCodeClient } from "@opencode/client/promise"
 import { Session } from "@opencode/schema/session"
 import { SessionMessage } from "@opencode/schema/session-message"
 import { HubClosed, type Hub } from "./hub"
-import { evaluate, type Message } from "./message"
+import { evaluate, isSafeId, type Message } from "./message"
 import { holdOrder, type OrderContext, processOrder } from "./orders"
 import { buildReplyData, createOutboxHandle, nextOutboxId, replyTarget } from "./outbox"
 import { type PeerContext, processPeerData, reportPeerFailure, wrapPeerData } from "./peers"
@@ -339,14 +339,27 @@ export function create(input: Dependencies): Daemon {
   }
 
   const recordIncoming = async (message: Message): Promise<boolean> => {
+    if (typeof message?.id !== "string" || !isSafeId(message.id)) return false
     const snapshot = store.current()
-    if (snapshot.seen.includes(message.id) || Object.hasOwn(snapshot.orders, message.id)) return false
-    const decision = evaluate(message, input.settings)
+    if (
+      snapshot.seen.includes(message.id) ||
+      Object.hasOwn(snapshot.orders, message.id) ||
+      snapshot.pending.some((item) => item.id === message.id)
+    ) {
+      return false
+    }
+    const decision = evaluate(message, input.settings, input.now())
     const thread = typeof message.thread === "string" && message.thread.length > 0 ? message.thread : message.id
     let newOrder: StoredOrder | undefined
 
     await store.mutate((current) => {
-      if (current.seen.includes(message.id) || Object.hasOwn(current.orders, message.id)) return current
+      if (
+        current.seen.includes(message.id) ||
+        Object.hasOwn(current.orders, message.id) ||
+        current.pending.some((item) => item.id === message.id)
+      ) {
+        return current
+      }
       const seen = [...current.seen, message.id]
       const nextOutbox = [...current.outbox]
       const seq = current.nextSeq ?? 1

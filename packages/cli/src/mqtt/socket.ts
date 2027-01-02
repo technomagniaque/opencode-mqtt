@@ -43,15 +43,27 @@ const MAX_REQUEST_BYTES = 64 * 1024
 function readRequest(socket: net.Socket): Promise<unknown> {
   return new Promise((resolve, reject) => {
     let received = Buffer.alloc(0)
-    socket.setTimeout(2_000, () => reject(new Error("No request")))
-    socket.once("close", () => reject(new Error("Closed before a request")))
+    let settled = false
+    const fail = (error: unknown) => {
+      if (settled) return
+      settled = true
+      socket.setTimeout(0)
+      socket.destroy()
+      reject(error)
+    }
+    socket.setTimeout(2_000, () => fail(new Error("No request")))
+    socket.once("close", () => fail(new Error("Closed before a request")))
     socket.on("data", (chunk) => {
+      if (settled) return
       received = Buffer.concat([received, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)])
       const newline = received.indexOf(0x0a)
-      if (newline === -1) {
-        if (received.length > MAX_REQUEST_BYTES) reject(new Error("Request too long"))
+      const length = newline === -1 ? received.length : newline
+      if (length > MAX_REQUEST_BYTES) {
+        fail(new Error("Request too long"))
         return
       }
+      if (newline === -1) return
+      settled = true
       socket.setTimeout(0)
       try {
         resolve(JSON.parse(received.subarray(0, newline).toString("utf8")))

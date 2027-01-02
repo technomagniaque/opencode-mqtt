@@ -1,0 +1,194 @@
+import { describe, expect, test } from "bun:test"
+import net from "node:net"
+import path from "node:path"
+import { evaluate } from "../../src/mqtt/message"
+import { requireLoopback } from "../../src/mqtt/server"
+import { listen } from "../../src/mqtt/socket"
+import { tmpdir } from "../fixture/tmpdir"
+import { COORDINATOR, order, peer, settings, STATE, World } from "./world"
+
+const TABLE = `${STATE}/jobs.json`
+const NOW = Date.parse("2026-01-05T17:00:00Z")
+
+async function started() {
+  const world = new World(settings())
+  const daemon = world.boot()
+  await world.settle(daemon.start())
+  return { world, daemon }
+}
+
+describe("hardening: replayed orders and hostile identifiers", () => {
+  test("a malformed message with an unsafe or missing id does not pollute seen in jobs.json", async () => {
+    const { world, daemon } = await started()
+    world.inbox.push(
+      { ...order("bad"), id: undefined as never },
+      order("../../escape"),
+      order("__proto__"),
+      order("good"),
+    )
+    await world.pass(daemon)
+    expect(world.runs("good")).toHaveLength(1)
+    const saved = JSON.parse(world.disk.get(TABLE)!) as { seen: unknown[] }
+    expect(saved.seen).toEqual(["good"])
+  })
+
+  test("an order whose id is already in pending is never replayed even if missing from seen", async () => {
+    const { world } = await started()
+    world.disk.set(
+      TABLE,
+      JSON.stringify({
+        v: 1,
+        jobs: [],
+        pending: [{ id: "held-1", thread: "thread-1", reason: "busy" }],
+        orders: {},
+        seen: [],
+        outbox: [],
+      }),
+    )
+    const next = world.boot()
+    await world.settle(next.start())
+    await world.deliver(next, order("held-1"))
+    expect(world.runs("held-1")).toHaveLength(0)
+    expect(world.sessions.size).toBe(0)
+  })
+
+  test("__proto__ is rejected as an unsafe message id", () => {
+    expect(evaluate(order("__proto__"), settings())).toMatchObject({ type: "ignore" })
+  })
+})
+
+describe("hardening: missing or expired signatures", () => {
+  test("an order whose ordre expiration timestamp is in the past is ignored and never downgraded to data", () => {
+    const cfg = settings({ peers: [COORDINATOR] })
+    const expiredA = order("exp-1", {
+      ordre: {
+        signe: true,
+        valide: true,
+        signe_par: COORDINATOR,
+        coordinateur: true,
+        expire_a: "2026-01-05T16:59:59Z",
+      } as never,
+    })
+    const expiredB = order("exp-2", {
+      ordre: {
+        signe: true,
+        valide: true,
+        signe_par: COORDINATOR,
+        coordinateur: true,
+        expires_at: "2026-01-05T17:00:00Z",
+      } as never,
+    })
+    const expiredC = order("exp-3", {
+      ordre: { signe: true, valide: true, signe_par: COORDINATOR, coordinateur: true, expire: "not-a-date" } as never,
+    })
+    const fresh = order("ok-1", {
+      ordre: {
+        signe: true,
+        valide: true,
+        signe_par: COORDINATOR,
+        coordinateur: true,
+        expire_a: "2026-01-05T17:05:00Z",
+      } as never,
+    })
+    expect(evaluate(expiredA, cfg, NOW)).toMatchObject({ type: "ignore" })
+    expect(evaluate(expiredB, cfg, NOW)).toMatchObject({ type: "ignore" })
+    expect(evaluate(expiredC, cfg, NOW)).toMatchObject({ type: "ignore" })
+    expect(evaluate(fresh, cfg, NOW)).toMatchObject({ type: "order" })
+  })
+
+  test("the daemon ignores an order expired before delivery according to its clock", async () => {
+    const { world, daemon } = await started()
+    world.now = Date.parse("2026-01-05T18:00:00Z")
+    await world.deliver(
+      daemon,
+      order("stale", {
+        ordre: {
+          signe: true,
+          valide: true,
+          signe_par: COORDINATOR,
+          coordinateur: true,
+          expire_a: "2026-01-05T17:30:00Z",
+        } as never,
+      }),
+    )
+    expect(world.runs("stale")).toHaveLength(0)
+    expect(world.sessions.size).toBe(0)
+  })
+
+  test("a peer message with an ordre block missing signe_par is ignored", () => {
+    const msg = peer("p-nosigner", {
+      ordre: { signe: true, valide: true, signe_par: null, coordinateur: false, raison: "ok" },
+    })
+    expect(evaluate(msg, settings(), NOW)).toMatchObject({ type: "ignore" })
+  })
+})
+
+describe("hardening: IPv6 loopback and control socket limits", () => {
+  test.each([
+    "http://[::1]:4096",
+    "http://[0:0:0:0:0:0:0:1]:4096",
+    "http://[::ffff:127.0.0.1]:4096",
+    "http://[::ffff:127.8.0.1]:4096",
+    "http://localhost.:4096",
+  ])("accepts loopback URL %s", (url) => {
+    expect(() => requireLoopback(url)).not.toThrow()
+  })
+
+  test.each([
+    "http://[::]:4096",
+    "http://[0:0:0:0:0:0:0:0]:4096",
+    "http://[fe80::1]:4096",
+    "http://[::ffff:192.0.2.1]:4096",
+    "http://[::ffff:0.0.0.0]:4096",
+  ])("refuses non-loopback IPv6 URL %s", (url) => {
+    expect(() => requireLoopback(url)).toThrow()
+  })
+
+  test("reaches a real IPv6 loopback HTTP server validated by requireLoopback", async () => {
+    const server = Bun.serve({
+      hostname: "::1",
+      port: 0,
+      fetch: () => Response.json({ ok: true }),
+    })
+    try {
+      const url = `http://[::1]:${server.port}`
+      expect(() => requireLoopback(url)).not.toThrow()
+      const res = await fetch(url)
+      expect(await res.json()).toEqual({ ok: true })
+    } finally {
+      server.stop(true)
+    }
+  })
+
+  test.skipIf(process.platform === "win32")("control socket rejects an oversized request line", async () => {
+    await using directory = await tmpdir()
+    const file = path.join(directory.path, "control.sock")
+    let handled = 0
+    const listener = await listen(
+      file,
+      async () => {
+        handled++
+        return { ok: true }
+      },
+      { request: true },
+    )
+    try {
+      const closed = await new Promise<boolean>((resolve) => {
+        const client = net.createConnection(file)
+        client.once("connect", () => {
+          client.write(`${JSON.stringify({ release: "x".repeat(80 * 1024) })}\n`)
+        })
+        client.once("close", () => resolve(true))
+        client.once("error", () => resolve(true))
+        setTimeout(() => {
+          client.destroy()
+          resolve(false)
+        }, 2_000)
+      })
+      expect(closed).toBe(true)
+      expect(handled).toBe(0)
+    } finally {
+      await listener.close()
+    }
+  })
+})

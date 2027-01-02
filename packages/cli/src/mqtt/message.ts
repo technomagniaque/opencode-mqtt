@@ -20,6 +20,9 @@ export type Message = {
     signe_par?: string | null
     coordinateur?: boolean
     raison?: string
+    expire_a?: string | null
+    expires_at?: string | null
+    expire?: string | null
   }
 }
 
@@ -51,8 +54,19 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
-function isSafeId(value: string): boolean {
-  return value.length <= 200 && SAFE_ID.test(value) && !value.includes("..")
+export function isSafeId(value: string): boolean {
+  return value.length <= 200 && value !== "__proto__" && SAFE_ID.test(value) && !value.includes("..")
+}
+
+function isExpiredOrdre(ordre: Record<string, unknown>, now: number): boolean {
+  for (const key of ["expire_a", "expires_at", "expire"] as const) {
+    const raw = ordre[key]
+    if (raw === undefined || raw === null) continue
+    if (typeof raw !== "string") return true
+    const parsed = Date.parse(raw)
+    if (!Number.isFinite(parsed) || parsed <= now) return true
+  }
+  return false
 }
 
 function parseAddress(address: string): { name: string; host: string; resource?: string } | undefined {
@@ -164,7 +178,7 @@ function evaluateOrderData(data: unknown, owner: string, settings: Settings): De
 }
 
 /** Says what a message may do. Pure: reads neither the disk nor the network. */
-export function evaluate(message: unknown, settings: Settings): Decision {
+export function evaluate(message: unknown, settings: Settings, now = Date.now()): Decision {
   if (!isRecord(message)) return { type: "ignore", reason: "malformed message" }
   if (typeof message.id !== "string" || !isSafeId(message.id)) return { type: "ignore", reason: "invalid id" }
   if (typeof message.from !== "string" || typeof message.to !== "string" || typeof message.text !== "string") {
@@ -183,14 +197,15 @@ export function evaluate(message: unknown, settings: Settings): Decision {
   if (message.ordre !== undefined) {
     if (!isRecord(message.ordre)) return { type: "ignore", reason: "invalid ordre" }
     const { signe, valide, coordinateur, signe_par } = message.ordre
-    // A broken or unverified signature block is never downgraded to peer data.
+    // A broken, expired, or unverified signature block is never downgraded to peer data.
     if (signe !== true || valide !== true) return { type: "ignore", reason: "invalid ordre" }
     if (typeof coordinateur !== "boolean") return { type: "ignore", reason: "invalid ordre" }
+    if (typeof signe_par !== "string" || signe_par.length === 0) return { type: "ignore", reason: "missing signer" }
+    if (isExpiredOrdre(message.ordre, now)) return { type: "ignore", reason: "expired ordre" }
 
     if (coordinateur === true) {
       if (settings.coordinators.length === 0) return { type: "ignore", reason: "no coordinators configured" }
       if (message.verified !== true) return { type: "ignore", reason: "unverified sender" }
-      if (typeof signe_par !== "string" || signe_par.length === 0) return { type: "ignore", reason: "missing signer" }
       if (typeof message.sender_account !== "string" || message.sender_account.length === 0) {
         return { type: "ignore", reason: "missing sender account" }
       }
