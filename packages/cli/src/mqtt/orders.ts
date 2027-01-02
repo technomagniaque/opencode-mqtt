@@ -75,6 +75,7 @@ export type OrderContext = {
   resetClient: () => void
   noticedMcpDirs: Set<string>
   onNotice?: (message: string) => void
+  signal?: AbortSignal
 }
 
 export async function holdOrder(
@@ -147,6 +148,7 @@ export async function finishOrder(
     continued: boolean
     tours: number
     restoreSnapshot?: boolean
+    preserveJobState?: boolean
     staleWriteSession?: StaleWriteSession
   },
 ): Promise<void> {
@@ -176,10 +178,14 @@ export async function finishOrder(
     return pushReplyAndAlert(current, ctx.settings, ctx.now(), {
       orderId: order.id,
       reply,
-      jobUpdate: (jobs) =>
-        params.restoreSnapshot
-          ? restoreJobFromSnapshot(jobs, order.thread, order.snapshot, "idle")
-          : jobs.map((job) => (job.thread === order.thread ? { ...job, state: "idle" } : job)),
+      ...(params.preserveJobState
+        ? {}
+        : {
+            jobUpdate: (jobs) =>
+              params.restoreSnapshot
+                ? restoreJobFromSnapshot(jobs, order.thread, order.snapshot, "idle")
+                : jobs.map((job) => (job.thread === order.thread ? { ...job, state: "idle" } : job)),
+          }),
       doneOrder: true,
       staleWriteSession: params.staleWriteSession,
     })
@@ -283,6 +289,12 @@ async function settleTurnResult(
   restorePermissions: ReturnType<typeof readOnly>,
   readFolders: string[],
 ): Promise<boolean> {
+  // Stopping the listener leaves the server turn running; restart will pick it up and restore permissions.
+  if (result.kind === "aborted") return true
+  if (result.kind === "session_missing") {
+    await holdOrder(ctx, order, "session_missing", { session: job.session })
+    return true
+  }
   let restored = true
   if (order.mode === "auto") {
     restored = await tryRestoreReadOnly(activeClient, job.session, restorePermissions)
@@ -338,6 +350,7 @@ export async function processOrder(ctx: OrderContext, order: StoredOrder): Promi
         sessionID: existing.session,
         continued: false,
         tours: existing.turns,
+        preserveJobState: true,
       })
       return
     }
@@ -351,6 +364,7 @@ export async function processOrder(ctx: OrderContext, order: StoredOrder): Promi
         sessionID: null,
         continued: false,
         tours: existing?.turns ?? 0,
+        preserveJobState: true,
       })
       return
     }
@@ -374,6 +388,7 @@ export async function processOrder(ctx: OrderContext, order: StoredOrder): Promi
           sessionID: namedSessionID,
           continued: false,
           tours: existing?.turns ?? 0,
+          preserveJobState: true,
         })
         return
       }
@@ -405,6 +420,7 @@ export async function processOrder(ctx: OrderContext, order: StoredOrder): Promi
           sessionID: null,
           continued: false,
           tours: existing?.turns ?? 0,
+          preserveJobState: true,
         })
         return
       }
@@ -555,6 +571,7 @@ export async function processOrder(ctx: OrderContext, order: StoredOrder): Promi
       sessionID,
       directory: activeOrder.directory,
       sleep: ctx.sleep,
+      signal: ctx.signal,
     })
     let writeRestored = activeOrder.mode !== "auto"
     try {
@@ -603,6 +620,7 @@ export async function processOrder(ctx: OrderContext, order: StoredOrder): Promi
         timeoutSeconds: activeOrder.timeout,
         now: ctx.now,
         sleep: ctx.sleep,
+        signal: ctx.signal,
       })
       writeRestored = await settleTurnResult(
         ctx,
@@ -667,6 +685,7 @@ export async function processOrder(ctx: OrderContext, order: StoredOrder): Promi
         sessionID,
         directory: activeOrder.directory,
         sleep: ctx.sleep,
+        signal: ctx.signal,
       })
       try {
         await watcher.ready
@@ -680,6 +699,7 @@ export async function processOrder(ctx: OrderContext, order: StoredOrder): Promi
           timeoutSeconds: activeOrder.timeout,
           now: ctx.now,
           sleep: ctx.sleep,
+          signal: ctx.signal,
         })
         writeRestored = await settleTurnResult(
           ctx,

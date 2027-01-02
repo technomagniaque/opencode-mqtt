@@ -196,6 +196,7 @@ const handler = Effect.fn("cli.mqtt.run")(function* () {
           }
         } finally {
           stop.abort()
+          yield* Effect.promise(() => daemon.close().catch(() => {}))
           if (control) yield* Effect.promise(() => control!.close().catch(() => {}))
           process.off("SIGINT", onSignal)
           process.off("SIGTERM", onSignal)

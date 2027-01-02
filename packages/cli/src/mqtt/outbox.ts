@@ -115,7 +115,7 @@ export function pushReplyAndAlert(
 }
 
 export type OutboxHandle = {
-  flush: () => Promise<boolean>
+  flush: (options?: { retryDueNow?: boolean }) => Promise<boolean>
 }
 
 export function createOutboxHandle(input: {
@@ -128,7 +128,7 @@ export function createOutboxHandle(input: {
   let outboxChain = Promise.resolve(true)
   let announcedDelayed = false
 
-  const flush = (): Promise<boolean> => {
+  const flush = (options: { retryDueNow?: boolean } = {}): Promise<boolean> => {
     const run = outboxChain.then(async () => {
       try {
         await input.store.serialize(input.store.reloadIfDirty)
@@ -136,7 +136,9 @@ export function createOutboxHandle(input: {
         return false
       }
       const now = input.now()
-      const ready = input.store.current().outbox.filter((item) => (item.nextAttemptAt ?? 0) <= now)
+      const ready = options.retryDueNow
+        ? input.store.current().outbox
+        : input.store.current().outbox.filter((item) => (item.nextAttemptAt ?? 0) <= now)
       for (const item of ready) {
         const activeHub = await input.ensureHub()
         if (!activeHub) return false

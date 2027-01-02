@@ -45,6 +45,8 @@ export interface Daemon {
   status(): Promise<Status>
   /** Removes the owner of a thread. Only a person's command asks for it: no message does. */
   release(thread: string): Promise<ReleaseAnswer>
+  /** Stops local hub/watchers cleanly without interrupting turns already running on the server. */
+  close(): Promise<void>
 }
 
 const MAX_CONCURRENT_THREADS = 2
@@ -60,8 +62,11 @@ export function create(input: Dependencies): Daemon {
 
   const queues = new Map<string, string[]>()
   const runningThreads = new Set<string>()
+  const runningSessions = new Set<string>()
   const deferredIds = new Set<string>()
   const noticedMcpDirs = new Set<string>()
+  const shutdown = new AbortController()
+  let closed = false
   let idleWaiters: Array<() => void> = []
 
   const closeHub = async () => {
@@ -113,6 +118,7 @@ export function create(input: Dependencies): Daemon {
     sleep: input.sleep,
     getClient,
     resetClient,
+    signal: shutdown.signal,
   }
 
   const orderCtx: OrderContext = {
@@ -319,16 +325,36 @@ export function create(input: Dependencies): Daemon {
     return (orders[id]!.nextRetryAt ?? 0) <= now
   }
 
+  const resolveTargetSession = (id: string): string | undefined => {
+    const current = store.current()
+    const order = Object.hasOwn(current.orders, id) ? current.orders[id] : undefined
+    if (!order) return undefined
+    if (order.sessionID) return order.sessionID
+    if (order.conversation.type === "session") return order.conversation.sessionID
+    if (order.conversation.type === "thread") {
+      return current.jobs.find((job) => job.thread === order.thread)?.session
+    }
+    return undefined
+  }
+
   const schedule = () => {
+    if (closed) {
+      notifyIdleIfDone()
+      return
+    }
     const now = input.now()
     for (const [thread, list] of queues) {
       if (runningThreads.size >= MAX_CONCURRENT_THREADS) break
       if (runningThreads.has(thread) || list.length === 0) continue
       const nextId = list[0]!
       if (!isRunnableOrder(nextId, now)) continue
+      const targetSession = resolveTargetSession(nextId)
+      if (targetSession && runningSessions.has(targetSession)) continue
       runningThreads.add(thread)
+      if (targetSession) runningSessions.add(targetSession)
       void processItem(nextId).finally(() => {
         runningThreads.delete(thread)
+        if (targetSession) runningSessions.delete(targetSession)
         // Keep the head entry in place after a transient failure so later orders on the thread cannot overtake it.
         if (!Object.hasOwn(store.current().orders, nextId)) removeFromQueue(thread, nextId)
         schedule()
@@ -502,7 +528,9 @@ export function create(input: Dependencies): Daemon {
     },
 
     async receive() {
+      if (closed) return false
       deferredIds.clear()
+      const wasConnected = hubConnected
       try {
         await store.serialize(store.reloadIfDirty)
       } catch {
@@ -516,6 +544,7 @@ export function create(input: Dependencies): Daemon {
       const flushed = await outbox.flush()
       if (!flushed) return false
 
+      let reconnected = false
       while (true) {
         const activeHub = await ensureHub()
         if (!activeHub) return false
@@ -523,9 +552,12 @@ export function create(input: Dependencies): Daemon {
         try {
           peeked = await activeHub.peek()
         } catch (error) {
+          hubConnected = false
           if (error instanceof HubClosed) await closeHub()
           return false
         }
+        if (!wasConnected) reconnected = true
+        hubConnected = true
         if (!peeked) break
 
         try {
@@ -539,6 +571,7 @@ export function create(input: Dependencies): Daemon {
         try {
           taken = await activeHub.take()
         } catch (error) {
+          hubConnected = false
           if (error instanceof HubClosed) await closeHub()
           return false
         }
@@ -554,7 +587,7 @@ export function create(input: Dependencies): Daemon {
         schedule()
       }
 
-      if (!(await outbox.flush())) return false
+      if (!(await outbox.flush({ retryDueNow: reconnected }))) return false
       schedule()
       return true
     },
@@ -582,6 +615,17 @@ export function create(input: Dependencies): Daemon {
         return result.ok ? result.state : current
       })
       return answer
+    },
+
+    async close() {
+      closed = true
+      shutdown.abort()
+      await closeHub()
+      if (runningThreads.size > 0) {
+        await new Promise<void>((resolve) => {
+          idleWaiters.push(resolve)
+        })
+      }
     },
 
     async status() {

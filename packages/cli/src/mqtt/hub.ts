@@ -46,7 +46,12 @@ function parseInboxMessage(raw: unknown): Message | undefined {
   const text = payload.content?.[0]?.text
   if (payload.isError) throw new Error(text || "Hub rejected inbox request")
   if (typeof text !== "string") return undefined
-  const parsed: unknown = JSON.parse(text)
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    throw new Error("Hub returned invalid inbox payload")
+  }
   if (typeof parsed !== "object" || parsed === null || !("messages" in parsed)) return undefined
   const messages = parsed.messages
   if (!Array.isArray(messages) || messages.length === 0) return undefined

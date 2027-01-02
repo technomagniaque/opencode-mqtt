@@ -1,17 +1,18 @@
 import { describe, expect, test } from "bun:test"
 import net from "node:net"
 import path from "node:path"
+import type { Settings } from "../../src/mqtt/settings"
 import { evaluate } from "../../src/mqtt/message"
 import { requireLoopback } from "../../src/mqtt/server"
 import { listen } from "../../src/mqtt/socket"
 import { tmpdir } from "../fixture/tmpdir"
-import { COORDINATOR, order, peer, settings, STATE, World } from "./world"
+import { COORDINATOR, OTHER_COORDINATOR, order, peer, settings, STATE, World } from "./world"
 
 const TABLE = `${STATE}/jobs.json`
 const NOW = Date.parse("2026-01-05T17:00:00Z")
 
-async function started() {
-  const world = new World(settings())
+async function started(overrides: Partial<Settings> = {}) {
+  const world = new World(settings(overrides))
   const daemon = world.boot()
   await world.settle(daemon.start())
   return { world, daemon }
@@ -190,5 +191,159 @@ describe("hardening: IPv6 loopback and control socket limits", () => {
     } finally {
       await listener.close()
     }
+  })
+})
+
+describe("hardening: bus disconnected then reconnected", () => {
+  test("a broker error on peek marks bus.connected false until peek succeeds again", async () => {
+    const { world, daemon } = await started()
+    expect(await world.settle(daemon.receive())).toBe(true)
+    expect(await world.settle(daemon.status())).toMatchObject({ bus: { connected: true } })
+
+    let brokerDown = true
+    world.refuse = (call) => {
+      if (brokerDown && call === "hub.peek") throw new Error("not connected to broker")
+    }
+    expect(await world.settle(daemon.receive())).toBe(false)
+    expect(await world.settle(daemon.status())).toMatchObject({ bus: { connected: false } })
+
+    brokerDown = false
+    expect(await world.settle(daemon.receive())).toBe(true)
+    expect(await world.settle(daemon.status())).toMatchObject({ bus: { connected: true } })
+  })
+
+  test("a reply delayed during a broker outage is flushed immediately when the bus reconnects", async () => {
+    const { world, daemon } = await started()
+    let brokerDown = false
+    world.turn = async () => {
+      brokerDown = true
+      return "done during outage"
+    }
+    world.refuse = (call) => {
+      if (brokerDown && (call === "hub.send" || call === "hub.peek")) {
+        throw new Error("not connected to broker")
+      }
+    }
+    world.inbox.push(order("a"))
+    await world.pass(daemon)
+    expect(world.answers("a")).toEqual([])
+    // Next receive sees the broker is down on peek as well.
+    expect(await world.settle(daemon.receive())).toBe(false)
+    expect(await world.settle(daemon.status())).toMatchObject({ bus: { connected: false, outbox: 1 } })
+
+    // Broker comes back immediately (without advancing the clock past the 30s outbox backoff).
+    brokerDown = false
+    expect(await world.settle(daemon.receive())).toBe(true)
+    expect(world.answers("a")).toMatchObject([{ text: "done during outage", data: { ok: true } }])
+  })
+})
+
+describe("hardening: two orders on the same thread or shared session", () => {
+  test("a rejected order on a held thread keeps its state held", async () => {
+    const { world, daemon } = await started({ maxTurns: 1 })
+    await world.deliver(daemon, order("a"))
+    // Put thread-1 in held state via relay_export failure.
+    world.refuse = (call) => {
+      if (call === "experimental.session.export") throw new Error("export failed")
+    }
+    await world.deliver(daemon, order("b"))
+    world.refuse = undefined
+    expect(await world.settle(daemon.status())).toMatchObject({ jobs: [{ thread: "thread-1", state: "held" }] })
+
+    // Another coordinator's order on the held thread must be rejected without resetting state to idle.
+    await world.deliver(daemon, order("c", {}, OTHER_COORDINATOR))
+    expect(world.answers("c")).toMatchObject([{ data: { ok: false, reason: "thread_owned_by_other" } }])
+    expect(await world.settle(daemon.status())).toMatchObject({ jobs: [{ thread: "thread-1", state: "held" }] })
+
+    // Same for an order with a symlink cwd outside allowed directories.
+    world.links.set("/work/escape", "/etc")
+    await world.deliver(daemon, order("d", { data: { cwd: "/work/escape" } }))
+    expect(world.answers("d")).toMatchObject([{ data: { ok: false, reason: "invalid_order" } }])
+    expect(await world.settle(daemon.status())).toMatchObject({ jobs: [{ thread: "thread-1", state: "held" }] })
+  })
+
+  test("two orders on different threads targeting the same session do not run concurrently", async () => {
+    const { world, daemon } = await started()
+    await world.deliver(daemon, order("seed"))
+    const sharedSession = world.prompts[0]!.sessionID
+
+    let inFlight = 0
+    let maxInFlight = 0
+    world.turn = async () => {
+      inFlight++
+      maxInFlight = Math.max(maxInFlight, inFlight)
+      for (let i = 0; i < 20; i++) await new Promise<void>((resolve) => setImmediate(resolve))
+      inFlight--
+      return "ok"
+    }
+    world.inbox.push(
+      order("t1", { thread: "thread-1", data: { mode: "auto", conversation: sharedSession } }),
+      order("t2", { thread: "thread-2", data: { mode: "plan", conversation: sharedSession } }),
+    )
+    await world.pass(daemon)
+    expect(world.runs("t1")).toHaveLength(1)
+    expect(world.runs("t2")).toHaveLength(1)
+    expect(maxInFlight).toBe(1)
+  })
+
+  test("a peer message that waited for a busy session restores the job state to idle", async () => {
+    const { world, daemon } = await started()
+    await world.deliver(daemon, order("a"))
+    const sessionID = world.prompts[0]!.sessionID
+    world.active.add(sessionID)
+    let polls = 0
+    const origRefuse = world.refuse
+    world.refuse = (call) => {
+      if (call === "session.active" && ++polls >= 2) world.active.delete(sessionID)
+      origRefuse?.(call)
+    }
+    await world.deliver(daemon, peer("p1"))
+    expect(await world.settle(daemon.status())).toMatchObject({ jobs: [{ thread: "thread-1", state: "idle" }] })
+  })
+})
+
+describe("hardening: stop or session loss during a running job", () => {
+  test("closing the daemon during a running turn leaves the server turn running and resumes on restart", async () => {
+    const { world, daemon } = await started()
+    const finish = Promise.withResolvers<string>()
+    world.turn = () => finish.promise
+    world.inbox.push(order("running-1"))
+    await world.settle(daemon.receive())
+    for (let i = 0; i < 200 && world.prompts.length === 0; i++) {
+      await new Promise<void>((resolve) => setImmediate(resolve))
+    }
+    expect(world.prompts).toHaveLength(1)
+
+    // Graceful close stops local watchers and hub without interrupting the server turn.
+    await daemon.close()
+    expect(world.interrupted).toEqual([])
+
+    // Turn finishes while daemon is stopped; restarted daemon picks up the result once.
+    finish.resolve("completed after stop")
+    while (world.active.size > 0) await new Promise<void>((resolve) => setImmediate(resolve))
+    const restarted = world.boot()
+    await world.settle(restarted.start())
+    await world.pass(restarted)
+    expect(world.answers("running-1")).toMatchObject([{ text: "completed after stop", data: { ok: true } }])
+    expect(world.runs("running-1")).toHaveLength(1)
+  })
+
+  test("deleting the session while a turn is running settles promptly as session_missing instead of timing out", async () => {
+    const { world, daemon } = await started()
+    world.turn = () => new Promise<string>(() => {})
+    world.inbox.push(order("vanish", { data: { timeout_s: 300 } }))
+    await world.settle(daemon.receive())
+    for (let i = 0; i < 200 && world.prompts.length === 0; i++) {
+      await new Promise<void>((resolve) => setImmediate(resolve))
+    }
+    expect(world.prompts).toHaveLength(1)
+    const before = world.now
+    // Session disappears from server mid-turn.
+    world.sessions.clear()
+    await world.settle(daemon.idle())
+    expect(world.now - before).toBeLessThan(30_000)
+    expect(world.answers("vanish")).toMatchObject([
+      { data: { ok: false, reason: "session_missing", mis_en_attente: true } },
+    ])
   })
 })

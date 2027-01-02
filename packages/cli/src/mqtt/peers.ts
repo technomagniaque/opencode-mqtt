@@ -34,6 +34,7 @@ export type PeerContext = {
   sleep: (milliseconds: number, signal?: AbortSignal) => Promise<void>
   getClient: () => Promise<OpenCodeClient>
   resetClient: () => void
+  signal?: AbortSignal
 }
 
 export async function reportPeerFailure(
@@ -91,6 +92,7 @@ export async function reportPeerFailure(
 
 export async function processPeerData(ctx: PeerContext, order: StoredOrder): Promise<void> {
   const existing = ctx.store.current().jobs.find((job) => job.thread === order.thread)
+  const previousJobState: "idle" | "held" = existing?.state === "held" ? "held" : "idle"
   const noteFile = order.noteFile ?? path.posix.join(ctx.state, "peers", order.id, "note.txt")
   const noteDir = path.posix.dirname(noteFile)
 
@@ -165,6 +167,7 @@ export async function processPeerData(ctx: PeerContext, order: StoredOrder): Pro
       sessionID,
       directory: sessionDirectory,
       sleep: ctx.sleep,
+      signal: ctx.signal,
     })
     try {
       await watcher.ready
@@ -185,11 +188,12 @@ export async function processPeerData(ctx: PeerContext, order: StoredOrder): Pro
         const presence = await checkPromptPresence(activeClient, sessionID, currentOrder.messageID)
         if (presence === "missing") {
           await reportPeerFailure(ctx, currentOrder, "failed", noteFile)
+          await restoreWaitingState(ctx, currentOrder.thread, previousJobState)
           return
         }
       }
       await watcher.sweep()
-      await waitForTurn({
+      const result = await waitForTurn({
         client: activeClient,
         sessionID,
         messageID: currentOrder.messageID,
@@ -198,7 +202,14 @@ export async function processPeerData(ctx: PeerContext, order: StoredOrder): Pro
         timeoutSeconds: currentOrder.timeout,
         now: ctx.now,
         sleep: ctx.sleep,
+        signal: ctx.signal,
       })
+      if (result.kind === "aborted") return
+      if (result.kind === "session_missing") {
+        await reportPeerFailure(ctx, currentOrder, "session_missing", noteFile)
+        await restoreWaitingState(ctx, currentOrder.thread, previousJobState)
+        return
+      }
     } finally {
       watcher.stop()
     }
@@ -209,12 +220,14 @@ export async function processPeerData(ctx: PeerContext, order: StoredOrder): Pro
     } catch (error) {
       if (isSessionNotFound(error)) {
         await reportPeerFailure(ctx, currentOrder, "session_missing", noteFile)
+        await restoreWaitingState(ctx, currentOrder.thread, previousJobState)
         return
       }
       throw error
     }
     if (presence === "missing") {
       await reportPeerFailure(ctx, currentOrder, "interrupted", noteFile)
+      await restoreWaitingState(ctx, currentOrder.thread, previousJobState)
       return
     }
     const watcher = startTurnWatcher({
@@ -222,11 +235,12 @@ export async function processPeerData(ctx: PeerContext, order: StoredOrder): Pro
       sessionID,
       directory: sessionDirectory,
       sleep: ctx.sleep,
+      signal: ctx.signal,
     })
     try {
       await watcher.ready
       await watcher.sweep()
-      await waitForTurn({
+      const result = await waitForTurn({
         client: activeClient,
         sessionID,
         messageID: currentOrder.messageID,
@@ -235,7 +249,14 @@ export async function processPeerData(ctx: PeerContext, order: StoredOrder): Pro
         timeoutSeconds: currentOrder.timeout,
         now: ctx.now,
         sleep: ctx.sleep,
+        signal: ctx.signal,
       })
+      if (result.kind === "aborted") return
+      if (result.kind === "session_missing") {
+        await reportPeerFailure(ctx, currentOrder, "session_missing", noteFile)
+        await restoreWaitingState(ctx, currentOrder.thread, previousJobState)
+        return
+      }
     } finally {
       watcher.stop()
     }
@@ -244,6 +265,18 @@ export async function processPeerData(ctx: PeerContext, order: StoredOrder): Pro
   await ctx.store.mutate((current) => {
     const orders = { ...current.orders }
     delete orders[currentOrder.id]
-    return { ...current, orders }
+    const jobs = current.jobs.map((job) =>
+      job.thread === currentOrder.thread && job.state === "waiting" ? { ...job, state: previousJobState } : job,
+    )
+    return { ...current, orders, jobs }
   })
+}
+
+async function restoreWaitingState(ctx: PeerContext, thread: string, state: "idle" | "held"): Promise<void> {
+  await ctx.store
+    .mutate((current) => ({
+      ...current,
+      jobs: current.jobs.map((job) => (job.thread === thread && job.state === "waiting" ? { ...job, state } : job)),
+    }))
+    .catch(() => {})
 }

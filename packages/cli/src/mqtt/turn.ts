@@ -16,11 +16,14 @@ const FORM_CANCELLED_FEEDBACK =
 
 const INTERRUPT_GRACE_MS = 10_000
 const WATCH_RETRY_MS = 500
+const WAIT_POLL_MS = 10_000
 const MESSAGE_PAGE_LIMIT = 200
 
 export type TurnResult =
   | { kind: "done"; outcome: SessionMessageIdle["outcome"]; text: string; errorMessage?: string }
   | { kind: "timeout" }
+  | { kind: "session_missing" }
+  | { kind: "aborted" }
 
 export type PromptPresence = "queued" | "delivered" | "missing"
 
@@ -169,8 +172,12 @@ export function startTurnWatcher(input: {
   sessionID: string
   directory: string
   sleep: (milliseconds: number, signal?: AbortSignal) => Promise<void>
+  signal?: AbortSignal
 }): TurnWatcher {
   const controller = new AbortController()
+  const onParentAbort = () => controller.abort()
+  if (input.signal?.aborted) controller.abort()
+  else input.signal?.addEventListener("abort", onParentAbort, { once: true })
   const owned = new Map<string, boolean>([[input.sessionID, true]])
 
   const ownsSession = async (targetID: string): Promise<boolean> => {
@@ -290,6 +297,7 @@ export function startTurnWatcher(input: {
     sweep,
     stop: () => {
       settleReady()
+      input.signal?.removeEventListener("abort", onParentAbort)
       controller.abort()
     },
   }
@@ -304,42 +312,83 @@ export async function waitForTurn(input: {
   timeoutSeconds: number
   now: () => number
   sleep: (milliseconds: number, signal?: AbortSignal) => Promise<void>
+  signal?: AbortSignal
 }): Promise<TurnResult> {
+  if (input.signal?.aborted) return { kind: "aborted" }
   // Check stored history first: a turn that finished while the listener was down must not be timed out.
-  const recorded = await findTurnOutcome(input.client, input.sessionID, input.messageID).catch(() => undefined)
-  if (recorded) return { kind: "done", ...recorded }
+  try {
+    const recorded = await findTurnOutcome(input.client, input.sessionID, input.messageID)
+    if (recorded) return { kind: "done", ...recorded }
+  } catch (error) {
+    if (isSessionNotFound(error)) return { kind: "session_missing" }
+  }
 
   const deadline = input.since + input.timeoutSeconds * 1_000
   const deadlineAbort = new AbortController()
+  const onParentAbort = () => deadlineAbort.abort()
+  if (input.signal?.aborted) return { kind: "aborted" }
+  input.signal?.addEventListener("abort", onParentAbort, { once: true })
   let finished = false
 
   const waitLoop = (async (): Promise<TurnResult> => {
-    while (!finished) {
-      const outcome = await findTurnOutcome(input.client, input.sessionID, input.messageID).catch(() => undefined)
-      if (outcome) {
-        finished = true
-        return { kind: "done", ...outcome }
-      }
+    while (!finished && !input.signal?.aborted) {
       try {
-        await input.client.experimental.session.wait({ sessionID: input.sessionID })
+        const outcome = await findTurnOutcome(input.client, input.sessionID, input.messageID)
+        if (outcome) {
+          finished = true
+          return { kind: "done", ...outcome }
+        }
+      } catch (error) {
+        if (isSessionNotFound(error)) {
+          finished = true
+          return { kind: "session_missing" }
+        }
+      }
+      if (finished || input.signal?.aborted) break
+      try {
+        const pollAbort = new AbortController()
+        const onStop = () => pollAbort.abort()
+        deadlineAbort.signal.addEventListener("abort", onStop, { once: true })
+        try {
+          await Promise.race([
+            input.client.experimental.session.wait({ sessionID: input.sessionID }),
+            input.sleep(WAIT_POLL_MS, pollAbort.signal),
+          ])
+        } finally {
+          deadlineAbort.signal.removeEventListener("abort", onStop)
+          pollAbort.abort()
+        }
+        if (finished || input.signal?.aborted) break
         const settled = await findTurnOutcome(input.client, input.sessionID, input.messageID)
         if (settled) {
           finished = true
           return { kind: "done", ...settled }
         }
-      } catch {
-        if (finished) break
+      } catch (error) {
+        if (isSessionNotFound(error)) {
+          finished = true
+          return { kind: "session_missing" }
+        }
+        if (finished || input.signal?.aborted) break
       }
       if (input.now() >= deadline) break
       await input.sleep(WATCH_RETRY_MS, deadlineAbort.signal)
     }
-    return { kind: "timeout" }
+    return input.signal?.aborted ? { kind: "aborted" } : { kind: "timeout" }
   })()
 
   const remaining = Math.max(0, deadline - input.now())
-  const timer = input.sleep(remaining, deadlineAbort.signal).then(() => "timeout" as const)
+  const timer = input
+    .sleep(remaining, deadlineAbort.signal)
+    .then(() => (input.signal?.aborted ? ("aborted" as const) : ("timeout" as const)))
   const first = await Promise.race([waitLoop, timer])
+  input.signal?.removeEventListener("abort", onParentAbort)
 
+  if (first === "aborted" || input.signal?.aborted) {
+    finished = true
+    deadlineAbort.abort()
+    return { kind: "aborted" }
+  }
   if (first !== "timeout") {
     finished = true
     deadlineAbort.abort()
@@ -348,8 +397,12 @@ export async function waitForTurn(input: {
 
   finished = true
   deadlineAbort.abort()
-  const lateCheck = await findTurnOutcome(input.client, input.sessionID, input.messageID).catch(() => undefined)
-  if (lateCheck) return { kind: "done", ...lateCheck }
+  try {
+    const lateCheck = await findTurnOutcome(input.client, input.sessionID, input.messageID)
+    if (lateCheck) return { kind: "done", ...lateCheck }
+  } catch (error) {
+    if (isSessionNotFound(error)) return { kind: "session_missing" }
+  }
 
   await input.client.session.interrupt({ sessionID: input.sessionID }).catch(() => {})
   await cancelBackgroundJobs(input.client, input.sessionID, input.directory, input.since)
